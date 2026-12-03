@@ -1,0 +1,8 @@
+-r dispatcher/requirements.txt
+-r worker/requirements.txt
+httpx==0.29.0
+pytest==9.2.0
+pytest-asyncio==1.5.0
+playwright==1.65.3
+psutil==7.2.2
+nbformat==5.11.1

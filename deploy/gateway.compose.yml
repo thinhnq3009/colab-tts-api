@@ -1,0 +1,31 @@
+name: tts-staging-https
+
+services:
+  nginx:
+    image: nginx:1.30.3-alpine@sha256:0d3b80406a13a767339fbe2f41406d6c7da727ab89cf8fae399e81f780f814d1
+    entrypoint: [nginx, -g, 'daemon off;']
+    user: '101:101'
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    pids_limit: 32
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m,mode=1777
+    ports:
+      - '0.0.0.0:${TTS_GATEWAY_PORT:-10444}:8443'
+    volumes:
+      - ./nginx-staging.conf:/etc/nginx/nginx.conf:ro
+      - ${TTS_GATEWAY_CERT_DIR:?set the gateway TLS directory}:/run/gateway:ro
+    networks: [tts]
+    logging:
+      driver: json-file
+      options:
+        max-size: '2m'
+        max-file: '2'
+
+networks:
+  tts:
+    name: ${TTS_GATEWAY_NETWORK:-tts-staging_default}
+    external: true

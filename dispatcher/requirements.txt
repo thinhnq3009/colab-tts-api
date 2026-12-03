@@ -1,0 +1,4 @@
+fastapi==0.165.1
+uvicorn==0.55.0
+redis==6.4.0
+boto3==1.44.18

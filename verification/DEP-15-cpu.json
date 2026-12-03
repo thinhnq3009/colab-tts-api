@@ -1,0 +1,55 @@
+{
+  "duration_seconds": 152.0,
+  "statuses": {
+    "miss_504": 29,
+    "miss_302": 1,
+    "hit_302": 1
+  },
+  "failures": {
+    "Expected 302, got HTTP 504": 29
+  },
+  "latency": {
+    "miss_redirect": {
+      "samples": 1,
+      "p50_ms": 4428.1,
+      "p95_ms": 4428.1,
+      "max_ms": 4428.1
+    },
+    "hit_redirect": {
+      "samples": 1,
+      "p50_ms": 56.1,
+      "p95_ms": 56.1,
+      "max_ms": 56.1
+    },
+    "s3_range": {
+      "samples": 1,
+      "p50_ms": 268.2,
+      "p95_ms": 268.2,
+      "max_ms": 268.2
+    }
+  },
+  "worker_stages": {
+    "inference": {
+      "samples": 2,
+      "p50_ms": 3595.7,
+      "p95_ms": 3726.6,
+      "max_ms": 3726.6
+    },
+    "mp3_encode": {
+      "samples": 2,
+      "p50_ms": 210.4,
+      "p95_ms": 257.7,
+      "max_ms": 257.7
+    },
+    "s3_put": {
+      "samples": 2,
+      "p50_ms": 198.7,
+      "p95_ms": 770.4,
+      "max_ms": 770.4
+    }
+  },
+  "cold_startup_to_ready_ms": 29165.7,
+  "warmup_inference_and_encode_ms": 2285.1,
+  "worker_tree_peak_rss_mib": 1571.9,
+  "worker_tree_sampled_cpu_seconds": 199.09
+}

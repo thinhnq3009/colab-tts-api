@@ -1,0 +1,7 @@
+**
+!dispatcher/
+!dispatcher/*.py
+!dispatcher/requirements.txt
+!shared/
+!shared/*.py
+!shared/queue.lua

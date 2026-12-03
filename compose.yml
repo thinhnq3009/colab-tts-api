@@ -1,0 +1,72 @@
+name: ${TTS_COMPOSE_PROJECT:-tts}
+
+x-logging: &bounded-logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+
+services:
+  dispatcher:
+    image: ${TTS_DISPATCHER_IMAGE:-tts-dispatcher:local}
+    build:
+      context: .
+      dockerfile: dispatcher/Dockerfile
+    restart: unless-stopped
+    env_file: ${TTS_CONFIG_DIR:?choose a TTS_CONFIG_DIR}/dispatcher.env
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:${TTS_DISPATCHER_PORT:-18080}:8080'
+    volumes:
+      - ${TTS_CONFIG_DIR:?choose a TTS_CONFIG_DIR}/redis-ca.pem:/run/redis-ca.pem:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: ${TTS_DISPATCHER_MEMORY:-256m}
+    pids_limit: 64
+    stop_grace_period: 15s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/live', timeout=2).close()
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    logging: *bounded-logging
+
+  redis:
+    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    command: [redis-server, /usr/local/etc/redis/redis.conf, --maxmemory, '${TTS_REDIS_MAXMEMORY:-160mb}']
+    restart: unless-stopped
+    ports:
+      - '${TTS_REDIS_BIND_ADDRESS:-127.0.0.1}:${TTS_REDIS_PORT:-6380}:6380'
+    volumes:
+      - ./deploy/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ${TTS_CONFIG_DIR:?choose a TTS_CONFIG_DIR}/redis:/run/redis:ro
+      - ${TTS_CONFIG_DIR:?choose a TTS_CONFIG_DIR}/redis-ca.pem:/run/redis-ca.pem:ro
+      - redis-data:/data
+    networks:
+      default:
+        aliases:
+          - ${TTS_REDIS_SERVER_NAME:?set the hostname on the Redis certificate}
+    security_opt: [no-new-privileges:true]
+    mem_limit: ${TTS_REDIS_MEMORY:-384m}
+    pids_limit: 64
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'REDISCLI_AUTH=$$(cat /run/redis/health.password) redis-cli --user health --tls --cacert /run/redis-ca.pem --sni "$${REDIS_SERVER_NAME}" -h "$${REDIS_SERVER_NAME}" -p 6380 PING | grep -qx PONG'
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    environment:
+      REDIS_SERVER_NAME: ${TTS_REDIS_SERVER_NAME:?set the hostname on the Redis certificate}
+    logging: *bounded-logging
+
+volumes:
+  redis-data:

@@ -1,0 +1,151 @@
+"""Initialize private runtime files for a new TTS Compose project on Linux."""
+
+import argparse
+import hashlib
+import ipaddress
+import os
+import re
+import secrets
+import shutil
+import tempfile
+from pathlib import Path
+
+
+# Redis runs as UID 999 in the pinned upstream Alpine image.
+REDIS_UID = 999
+
+CONNECTION_COMMANDS = "ping client|setinfo hello"
+SCRIPT_COMMANDS = "evalsha script|load time hget hset hdel get del zrem xack xdel publish zcard"
+DISPATCHER_COMMANDS = "hgetall xgroup|create subscribe unsubscribe zrangebyscore zremrangebyscore zcount xadd pexpire set zadd"
+WORKER_COMMANDS = "xgroup|create xreadgroup xautoclaim xclaim hmget hincrby zremrangebyscore set zadd"
+
+
+def redis_acl(namespace, dispatcher_password, worker_password, health_password):
+    def rule(name, password, commands, scoped=True):
+        digest = hashlib.sha256(password.encode()).hexdigest()
+        namespace_permissions = f" ~{namespace}:* &{namespace}:done" if scoped else ""
+        permissions = " ".join(f"+{command}" for command in commands.split())
+        return f"user {name} on #{digest} resetkeys resetchannels -@all{namespace_permissions} {permissions}"
+
+    common = f"{CONNECTION_COMMANDS} {SCRIPT_COMMANDS}"
+    return "\n".join((
+        "user default off resetpass resetkeys resetchannels -@all",
+        rule("dispatcher", dispatcher_password, f"{common} {DISPATCHER_COMMANDS}"),
+        rule("worker", worker_password, f"{common} {WORKER_COMMANDS}"),
+        rule("health", health_password, "ping", scoped=False),
+        "",
+    ))
+
+
+def write_file(path, value, mode=0o600, redis_owned=False):
+    path.write_text(value, encoding="utf-8")
+    path.chmod(mode)
+    if redis_owned:
+        os.chown(path, REDIS_UID, 0)
+
+
+def init_runtime(options):
+    dispatcher_password = secrets.token_hex(32)
+    worker_password = secrets.token_hex(32)
+    health_password = secrets.token_hex(32)
+    api_key = secrets.token_hex(32)
+    hostname = options.redis_hostname
+    runtime_dir = options.directory.resolve()
+    runtime_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if runtime_dir.exists():
+        raise FileExistsError(f"Runtime already exists at {runtime_dir}")
+
+    with tempfile.TemporaryDirectory(dir=runtime_dir.parent) as temp:
+        staging = Path(temp) / "runtime"
+        staging.mkdir(mode=0o700)
+        redis_dir = staging / "redis"
+        redis_dir.mkdir(mode=0o700)
+        os.chown(redis_dir, REDIS_UID, 0)
+
+        write_file(redis_dir / "server.key", options.tls_key.read_text(), 0o400, redis_owned=True)
+        write_file(redis_dir / "server.fullchain.pem", options.tls_fullchain.read_text(), 0o400, redis_owned=True)
+        write_file(redis_dir / "health.password", health_password, 0o400)
+        write_file(redis_dir / "users.acl", redis_acl(
+            options.namespace, dispatcher_password, worker_password, health_password,
+        ), 0o400, redis_owned=True)
+        shutil.copyfile(options.tls_ca, staging / "redis-ca.pem")
+        (staging / "redis-ca.pem").chmod(0o644)
+
+        write_file(staging / "compose.env", (
+            f"TTS_CONFIG_DIR='{runtime_dir}'\n"
+            f"TTS_COMPOSE_PROJECT={options.project}\n"
+            f"TTS_REDIS_SERVER_NAME={hostname}\n"
+            f"TTS_REDIS_BIND_ADDRESS={options.redis_bind}\n"
+            f"TTS_REDIS_PORT={options.redis_port}\n"
+            f"TTS_DISPATCHER_PORT={options.dispatcher_port}\n"
+        ))
+        shared = (
+            f"REDIS_NAMESPACE={options.namespace}\n"
+            f"S3_BUCKET={options.bucket}\n"
+            f"S3_REGION={options.region}\n"
+        )
+        write_file(staging / "dispatcher.env", (
+            f"TTS_API_KEY={api_key}\n"
+            f"TTS_CORS_ORIGINS={options.cors_origins}\n"
+            f"REDIS_URL=rediss://dispatcher:{dispatcher_password}@{hostname}:6380/0"
+            "?ssl_check_hostname=true&ssl_ca_certs=/run/redis-ca.pem\n"
+            f"{shared}"
+            "S3_ADDRESSING_STYLE=virtual\n"
+        ))
+        write_file(staging / "worker.env", (
+            f"REDIS_URL=rediss://worker:{worker_password}@{options.redis_worker_host}:{options.redis_port}/0"
+            "?ssl_check_hostname=true\n"
+            f"{shared}"
+            f"S3_AUDIO_PREFIX={options.audio_prefix}\n"
+        ))
+        staging.rename(runtime_dir)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("directory", type=Path)
+    ap.add_argument("--redis-hostname", required=True)
+    ap.add_argument("--redis-worker-host", help="Certificate SAN reached by external workers")
+    ap.add_argument("--tls-fullchain", type=Path, required=True)
+    ap.add_argument("--tls-key", type=Path, required=True)
+    ap.add_argument("--tls-ca", type=Path, default=Path("/etc/ssl/certs/ca-certificates.crt"))
+    ap.add_argument("--bucket", required=True)
+    ap.add_argument("--region", default="ap-southeast-1")
+    ap.add_argument("--namespace", required=True)
+    ap.add_argument("--audio-prefix", required=True)
+    ap.add_argument("--project", required=True)
+    ap.add_argument("--cors-origins", default="")
+    ap.add_argument("--redis-bind", type=ipaddress.IPv4Address, default="127.0.0.1")
+    ap.add_argument("--redis-port", type=int, default=6380)
+    ap.add_argument("--dispatcher-port", type=int, default=18080)
+    args = ap.parse_args()
+    args.redis_worker_host = args.redis_worker_host or args.redis_hostname
+
+    for name, value, pattern in (
+        ("Redis hostname", args.redis_hostname, r"(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+"),
+        ("Redis worker host", args.redis_worker_host, r"[a-zA-Z0-9.-]{1,253}"),
+        ("namespace", args.namespace, r"[-_a-zA-Z0-9:.]{1,128}"),
+        ("bucket", args.bucket, r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]"),
+        ("region", args.region, r"[a-z0-9-]+"),
+        ("audio prefix", args.audio_prefix, r"[a-zA-Z0-9][a-zA-Z0-9/_-]*[a-zA-Z0-9_-]"),
+        ("Compose project", args.project, r"[a-z0-9][a-z0-9_-]*"),
+        ("CORS origins", args.cors_origins, r"[a-zA-Z0-9:/.,_-]*"),
+    ):
+        if not re.fullmatch(pattern, value):
+            ap.error(f"Invalid {name}")
+    if any(not 1 <= port <= 65_535 for port in (args.redis_port, args.dispatcher_port)):
+        ap.error("Invalid TCP port")
+    if re.search(r"['\r\n]", str(args.directory.resolve())):
+        ap.error("Runtime directory contains unsupported characters")
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        ap.error("Run on the Linux deployment host with sudo to set Redis key permissions")
+    os.umask(0o077)
+    try:
+        init_runtime(args)
+    except OSError as error:
+        ap.exit(1, f"Runtime setup failed: {error}\n")
+    print(f"Runtime initialized at {args.directory.resolve()}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,181 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Distributed TTS Dispatcher",
+    "description": "Synchronous HTTP playback backed by Redis and direct S3 media download.",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/health/live": {
+      "get": {
+        "summary": "Live",
+        "operationId": "live_health_live_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tts/voices": {
+      "get": {
+        "summary": "List enabled voice slugs for playback",
+        "operationId": "list_voices_api_tts_voices_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "summary": "Ready",
+        "operationId": "ready_health_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "503": {
+            "description": "Redis unavailable."
+          }
+        }
+      }
+    },
+    "/api/tts": {
+      "get": {
+        "summary": "Wait for speech and redirect to a private S3 object",
+        "operationId": "playback_api_tts_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {}
+        ],
+        "responses": {
+          "302": {
+            "description": "Issue a fresh S3 GET URL after a successful upload or cache hit.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "example": "no-store"
+                }
+              },
+              "X-Request-Id": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-TTS-Cache": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "MISS",
+                    "HIT"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or whitespace-only text.",
+            "content": {
+              "text/plain": {}
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key."
+          },
+          "413": {
+            "description": "Query exceeds the configured byte limit."
+          },
+          "429": {
+            "description": "Queue or HTTP waiter limit reached.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Synthesis failed."
+          },
+          "503": {
+            "description": "Voice, worker, Redis, or signing unavailable."
+          },
+          "504": {
+            "description": "Playback deadline expired."
+          }
+        },
+        "parameters": [
+          {
+            "name": "text",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Trimmed and capped at 1,500 UTF-16 units."
+          },
+          {
+            "name": "rate",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "JavaScript Number, default 1, clamped to 0.5–1.5."
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Voice slug from GET /api/tts/voices or a legacy alias. Defaults to server voice."
+          },
+          {
+            "name": "hype",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Use exactly 1 to apply +40% gain."
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "HTTPBearer": {
+        "type": "http",
+        "description": "Required when TTS_API_KEY is configured. A trusted same-origin proxy can authenticate the browser separately and inject this header upstream.",
+        "scheme": "bearer"
+      }
+    }
+  }
+}
