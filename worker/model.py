@@ -2,13 +2,17 @@ import json
 import multiprocessing
 import os
 import signal
+from dataclasses import dataclass
+from functools import partial
 from importlib.metadata import distribution
 from multiprocessing.connection import Connection
+from pathlib import Path
 
 import numpy as np
 
 from .config import WorkerSettings
 from .onnx_assets import ONNX_MODEL_SUBDIR, cache_dir, pinned_model, verify_pinned_codec
+from .profile_cache import VoiceProfile, validate_profile
 
 
 CODEC_REPO = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano"
@@ -21,6 +25,18 @@ MODEL_FILES = [
 
 class EngineUnavailable(RuntimeError):
     """The model process died or exceeded its hard timeout."""
+
+
+@dataclass(frozen=True)
+class _SynthesizeRequest:
+    text: str
+    voice: str | VoiceProfile
+
+
+@dataclass(frozen=True)
+class _EnrollRequest:
+    wav_path: Path
+    denoise: bool
 
 
 class _VieNeuModel:
@@ -90,12 +106,40 @@ class _VieNeuModel:
             else:
                 os.environ["VIENEU_TRUST_REMOTE_CODE"] = trust_value
 
-    def synthesize(self, text: str, voice: str) -> np.ndarray:
+    def synthesize(self, text: str, voice: str | VoiceProfile) -> np.ndarray:
+        if not isinstance(voice, str):
+            if self.settings.model_device == "cpu":
+                raise ValueError("Voice cloning requires CUDA")
+            validate_profile(voice)
         return self.model.infer(
             text, voice=voice, apply_watermark=False,
             max_new_frames=self.settings.max_new_frames,
             max_chars=self.settings.max_chunk_chars,
         )
+
+    def enroll_reference(self, path: Path, denoise: bool) -> VoiceProfile:
+        if self.settings.model_device == "cpu":
+            raise ValueError("Voice cloning requires CUDA")
+        # The SDK normally writes its trimmed WAV in a shared cache directory.
+        # Route this intermediate into the caller's private job directory, which
+        # the parent can remove even if a hard timeout terminates this process.
+        original_preclean = self.model._preclean_reference_audio
+        self.model._preclean_reference_audio = partial(
+            original_preclean, out_path=str(path.with_name("sdk-reference.wav")),
+        )
+        try:
+            embedding, codes = self.model.encode_reference(path, denoise=denoise)
+        finally:
+            del self.model._preclean_reference_audio
+        if embedding is None or codes is None:
+            raise ValueError("VieNeu did not return a complete voice profile")
+        discrete_codes = np.asarray(codes)
+        if discrete_codes.dtype.kind not in {"i", "u"}:
+            raise ValueError("VieNeu reference codes must be integers")
+        return validate_profile({
+            "speaker_emb": np.asarray(embedding, dtype="<f4"),
+            "codes": discrete_codes.astype("<i8", copy=False),
+        })
 
     def close(self) -> None:
         self.model.close()
@@ -112,16 +156,22 @@ def _model_server(pipe: Connection, settings: WorkerSettings) -> None:
             if request is None:
                 break
             try:
-                samples = model.synthesize(*request)
-                if samples.size > model.sample_rate * settings.max_audio_seconds:
-                    raise ValueError("Waveform exceeds the configured limit")
-                pipe.send(("audio", samples))
+                if isinstance(request, _SynthesizeRequest):
+                    samples = model.synthesize(request.text, request.voice)
+                    if samples.size > model.sample_rate * settings.max_audio_seconds:
+                        raise ValueError("Waveform exceeds the configured limit")
+                    pipe.send(("audio", samples))
+                elif isinstance(request, _EnrollRequest):
+                    profile = model.enroll_reference(request.wav_path, request.denoise)
+                    pipe.send(("profile", profile))
+                else:
+                    raise ValueError("Unknown model operation")
             except Exception as error:
                 # A runtime failure requires the worker supervisor to restart the model process.
                 if isinstance(error, RuntimeError):
                     pipe.send(("model_unavailable", type(error).__name__))
                     return
-                pipe.send(("synthesis_error", type(error).__name__))
+                pipe.send(("operation_error", type(error).__name__))
     except Exception as error:
         try:
             pipe.send(("model_unavailable", type(error).__name__))
@@ -145,7 +195,7 @@ class VieNeuEngine:
             self._process.start()
             child.close()
             status, result = self._receive(settings.model_startup_ms)
-            if status != "ready":
+            if status != "ready" or type(result) is not int or result < 1:
                 raise EngineUnavailable(f"VieNeu startup failed ({result})")
             self.sample_rate = result
         except BaseException:
@@ -156,23 +206,37 @@ class VieNeuEngine:
     def _receive(self, timeout_ms: int) -> tuple:
         try:
             if self._pipe.poll(timeout_ms / 1_000):
-                return self._pipe.recv()
+                message = self._pipe.recv()
+                if not isinstance(message, tuple) or len(message) != 2 or not isinstance(message[0], str):
+                    raise EngineUnavailable("VieNeu returned an invalid model response")
+                return message
         except (OSError, EOFError) as error:
             raise EngineUnavailable("VieNeu model process disconnected") from error
         raise EngineUnavailable("VieNeu model process exceeded its time limit")
 
-    def synthesize(self, text: str, voice: str) -> np.ndarray:
+    def _request(self, request: _SynthesizeRequest | _EnrollRequest, timeout_ms: int, expected: str):
         try:
-            self._pipe.send((text, voice))
-            status, result = self._receive(self.settings.inference_timeout_ms)
-            if status == "model_unavailable":
-                raise EngineUnavailable(f"VieNeu model process failed ({result})")
+            self._pipe.send(request)
+            status, result = self._receive(timeout_ms)
+            kind = result if isinstance(result, str) and result.isidentifier() else "invalid_response"
+            if status not in {expected, "operation_error"}:
+                raise EngineUnavailable(f"VieNeu model process failed ({kind})")
         except (OSError, EOFError, EngineUnavailable) as error:
             self._shutdown(graceful=False)
             raise EngineUnavailable("VieNeu model process requires a restart") from error
-        if status != "audio":
-            raise ValueError(f"VieNeu synthesis failed ({result})")
+        if status != expected:
+            raise ValueError(f"VieNeu model operation failed ({kind})")
         return result
+
+    def synthesize(self, text: str, voice: str | VoiceProfile) -> np.ndarray:
+        result = self._request(_SynthesizeRequest(text, voice), self.settings.inference_timeout_ms, "audio")
+        if not isinstance(result, np.ndarray) or result.ndim != 1:
+            raise ValueError("Invalid model waveform")
+        return result
+
+    def enroll_reference(self, path: Path, denoise: bool) -> VoiceProfile:
+        result = self._request(_EnrollRequest(path, denoise), self.settings.clone_timeout_ms, "profile")
+        return validate_profile(result)
 
     def _shutdown(self, *, graceful: bool) -> None:
         if self._pipe.closed:

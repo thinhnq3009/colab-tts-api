@@ -4,6 +4,7 @@ import pytest
 
 from dispatcher.config import Settings
 from dispatcher.contract import cache_digest, playback_parameters
+from shared.voices import VoiceRef
 
 
 def playback(**params):
@@ -42,3 +43,26 @@ def test_cache_partitions_render_config_and_tenant():
                  "voice", "voice_profile_version", "encoder_revision", "format", "sample_rate",
                  "text", "speed", "pitch", "gain"):
         assert cache_digest("tenant-a", {**request, name: "changed"}) != digest
+
+
+def test_preset_digest_matches_pre_clone_release():
+    request = playback(text="Synthetic cue", v="m", rate="1.25", hype="1")
+    assert cache_digest("tenant-a", request) == (
+        "394422476d659fa551f97835f4828eefee7d5dc2dd0c5fd5a5819fd8e1b0ab76"
+    )
+
+
+def test_clone_digest_partitions_tenant_voice_revision_and_profile_hash():
+    voice = "clone-5352d9e3-6b0c-4b81-a908-490778857e4e"
+    other_voice = "clone-6ddcfc9b-bac9-4fcf-afc8-06fd8490bf83"
+
+    def digest(tenant="tenant-a", voice_id=voice, revision=1, checksum="b" * 64, compatibility="c" * 64):
+        descriptor = VoiceRef(tenant, voice_id, revision, "profile", checksum, "manifest", compatibility)
+        return cache_digest("shared-deployment", {
+            **playback(text="Synthetic cue", v=voice_id), **descriptor.playback_fields(),
+        })
+
+    base = digest()
+    assert base != cache_digest("shared-deployment", playback(text="Synthetic cue", v="f"))
+    assert len({base, digest(voice_id=other_voice), digest(tenant="tenant-b"), digest(revision=2),
+                digest(checksum="d" * 64), digest(compatibility="e" * 64)}) == 6

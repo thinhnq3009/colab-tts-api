@@ -1,0 +1,222 @@
+{
+  "status": "passed",
+  "samples_per_mode": 4,
+  "revisions": {
+    "model": "pnnbao-ump/VieNeu-TTS-v3-Turbo",
+    "model_revision": "61b85e3d937fbbacb387714180e8182823512523",
+    "sdk_revision": "a37952907cd2e30e4105faee9f2c2abd22e9f5c2",
+    "codec_revision": "6aa02b01e445cc585582cf0ba480bc3ea6c8dd68"
+  },
+  "playback_deadline_ms": 5000,
+  "workers": {
+    "enrollment_a": {
+      "model_startup_ms": 11229.31,
+      "worker_warmup_ms": 1815.91,
+      "reference_downloads": 2,
+      "profile_object_downloads": 0
+    },
+    "playback_b": {
+      "model_startup_ms": 10699.21,
+      "worker_warmup_ms": 2050.66,
+      "reference_downloads": 0,
+      "profile_object_downloads": 4
+    },
+    "restarted_a": {
+      "model_startup_ms": 11263.12,
+      "worker_warmup_ms": 1605.29,
+      "reference_downloads": 0,
+      "profile_object_downloads": 4
+    }
+  },
+  "denoise_modes": {
+    "original": {
+      "complete_http_ms": 13.89,
+      "preset_playback_during_enrollment_ms": 1148.89,
+      "init_to_ready_observed_ms": 2594.94,
+      "persisted_profile": {
+        "attempts": 1,
+        "revision": 1,
+        "profile_bytes": 14086,
+        "speaker_emb_shape": [
+          192
+        ],
+        "codes_shape": [
+          100,
+          16
+        ],
+        "profile_read_verified": true
+      },
+      "audio_miss": {
+        "samples": 4,
+        "p50_ms": 939.7,
+        "p95_ms": 1076.0,
+        "max_ms": 1076.0
+      },
+      "audio_hit": {
+        "samples": 4,
+        "p50_ms": 4.7,
+        "p95_ms": 6.1,
+        "max_ms": 6.1
+      },
+      "cold_model_profile_http_ms": 1075.98,
+      "warm_model_profile_http": {
+        "samples": 3,
+        "p50_ms": 939.7,
+        "p95_ms": 1005.5,
+        "max_ms": 1005.5
+      },
+      "samples_ms": {
+        "miss": [
+          1075.98,
+          1005.48,
+          939.67,
+          868.21
+        ],
+        "hit": [
+          6.09,
+          4.88,
+          4.7,
+          4.67
+        ]
+      },
+      "worker_b_profile_object_downloads": 2,
+      "offline_audio_hit_ms": 5.46,
+      "restart_uncached_playback_ms": 989.03,
+      "delete_gc_verified": true
+    },
+    "denoised": {
+      "complete_http_ms": 6.96,
+      "preset_playback_during_enrollment_ms": 1297.89,
+      "init_to_ready_observed_ms": 8345.52,
+      "persisted_profile": {
+        "attempts": 1,
+        "revision": 1,
+        "profile_bytes": 14086,
+        "speaker_emb_shape": [
+          192
+        ],
+        "codes_shape": [
+          100,
+          16
+        ],
+        "profile_read_verified": true
+      },
+      "audio_miss": {
+        "samples": 4,
+        "p50_ms": 941.5,
+        "p95_ms": 1209.4,
+        "max_ms": 1209.4
+      },
+      "audio_hit": {
+        "samples": 4,
+        "p50_ms": 4.2,
+        "p95_ms": 5.3,
+        "max_ms": 5.3
+      },
+      "cold_model_profile_http_ms": 1209.44,
+      "warm_model_profile_http": {
+        "samples": 3,
+        "p50_ms": 941.5,
+        "p95_ms": 1078.3,
+        "max_ms": 1078.3
+      },
+      "samples_ms": {
+        "miss": [
+          1209.44,
+          1078.29,
+          941.51,
+          918.52
+        ],
+        "hit": [
+          4.34,
+          5.35,
+          4.03,
+          4.25
+        ]
+      },
+      "worker_b_profile_object_downloads": 2,
+      "offline_audio_hit_ms": 4.69,
+      "restart_uncached_playback_ms": 844.74,
+      "delete_gc_verified": true
+    }
+  },
+  "duration_ms": 64663.47,
+  "metrics": {
+    "duration_ms": {
+      "enqueue": {
+        "count": 2,
+        "p50": 0.9,
+        "p95": 1.0
+      },
+      "queue": {
+        "count": 2,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "download": {
+        "count": 2,
+        "p50": 19.7,
+        "p95": 25.8
+      },
+      "decode": {
+        "count": 2,
+        "p50": 321.2,
+        "p95": 348.8
+      },
+      "enroll": {
+        "count": 2,
+        "p50": 1835.4,
+        "p95": 7877.0
+      },
+      "upload": {
+        "count": 2,
+        "p50": 14.5,
+        "p95": 16.2
+      },
+      "commit": {
+        "count": 2,
+        "p50": 0.4,
+        "p95": 1.1
+      },
+      "profile_cache_miss": {
+        "count": 4,
+        "p50": 9.5,
+        "p95": 15.3
+      },
+      "playback_cold": {
+        "count": 4,
+        "p50": 908.3,
+        "p95": 1201.2
+      },
+      "profile_cache_hit": {
+        "count": 6,
+        "p50": 0.6,
+        "p95": 0.6
+      },
+      "playback_warm": {
+        "count": 6,
+        "p50": 881.2,
+        "p95": 1019.4
+      }
+    },
+    "outcomes": {
+      "ready": 2
+    },
+    "errors": {},
+    "profile_cache": {
+      "miss": 4,
+      "hit": 6
+    },
+    "profile_hit_ratio": 0.6,
+    "gpu_memory_used_mib": {
+      "count": 120,
+      "p50": 1801.0,
+      "p95": 2727.0
+    },
+    "gpu_utilization_pct": {
+      "count": 120,
+      "p50": 0.0,
+      "p95": 99.0
+    }
+  }
+}

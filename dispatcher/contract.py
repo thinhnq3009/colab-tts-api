@@ -3,6 +3,8 @@ import json
 import re
 from urllib.parse import parse_qs
 
+from shared.voices import CLONE_PREFIX
+
 from .config import Settings, VOICE_ALIASES
 
 
@@ -34,10 +36,14 @@ def playback_parameters(query: bytes, settings: Settings) -> dict:
     raw_text = ",".join(values.get("text", ())).strip(JS_WHITESPACE)
     text = raw_text.encode("utf-16-le")[:3_000].decode("utf-16-le", "surrogatepass")
     voice_values = values.get("v", [])
-    voice = voice_values[0] if len(voice_values) == 1 else None
+    clone_values = [value for value in voice_values if value.startswith(CLONE_PREFIX)]
+    # An ambiguous reserved slug is an invalid clone selection, never a preset fallback.
+    voice = CLONE_PREFIX if clone_values and len(voice_values) != 1 else (
+        voice_values[0] if len(voice_values) == 1 else ""
+    )
     return {
         "text": text,
-        "voice": voice if voice in VOICE_ALIASES else settings.default_voice,
+        "voice": voice if voice in VOICE_ALIASES or voice.startswith(CLONE_PREFIX) else settings.default_voice,
         "speed": _rate(values.get("rate", [])),
         "gain": 1.4 if values.get("hype") == ["1"] else 1.0,
         "pitch": settings.pitch,

@@ -73,7 +73,7 @@ class Queue:
         self.cursor, messages = claimed[:2]
         if not messages:
             result = await self.redis.xreadgroup(GROUP, "replicas", {self.stream: ">"},
-                                                 count=1, block=max(1, block_ms))
+                                                 count=1, block=max(1, block_ms) if block_ms else None)
             if not result:
                 return None
             messages = result[0][1]
@@ -89,8 +89,13 @@ class Queue:
     async def renew(self, claim, lease_ms):
         return bool(await self._run("renew", claim.job_id, claim.token, lease_ms))
 
-    async def finish(self, claim, object_key, cache_ttl_ms):
-        return bool(await self._run("finish", claim.job_id, claim.token, object_key, cache_ttl_ms))
+    async def finish(self, claim, object_key, cache_ttl_ms, *, voice_guard=None):
+        guard = ()
+        if voice_guard is not None:
+            namespace, voice = voice_guard
+            guard = (f"{namespace}:voices:{voice.tenant}:{voice.voice_id}", voice.revision,
+                     voice.profile_sha256, voice.compatibility)
+        return bool(await self._run("finish", claim.job_id, claim.token, object_key, cache_ttl_ms, *guard))
 
     async def fail(self, claim, retry, max_attempts):
         return bool(await self._run("fail", claim.job_id, claim.token, int(retry), max_attempts))

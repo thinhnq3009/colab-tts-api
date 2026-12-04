@@ -88,6 +88,15 @@ if op == 'renew' then
     redis.call('HSET', j, 'lease', now + ARGV[4])
     redis.call('XCLAIM', stream, group, 'replicas', 0, redis.call('HGET', j, 'entry'), 'JUSTID')
 elseif op == 'finish' then
+    if ARGV[6] then
+        local vstate, revision, checksum, compat = unpack(
+            redis.call('HMGET', ARGV[6], 'status', 'revision', 'profile_sha256', 'compatibility')
+        )
+        if vstate ~= 'ready' or revision ~= ARGV[7] or checksum ~= ARGV[8] or compat ~= ARGV[9] then
+            terminate(id, 'failed')
+            return 0
+        end
+    end
     redis.call('SET', ns .. 'cache:' .. redis.call('HGET', j, 'digest'), ARGV[4], 'PX', ARGV[5])
     redis.call('HSET', j, 'object_key', ARGV[4])
     terminate(id, 'succeeded')

@@ -1,0 +1,45 @@
+{
+  "model": "pnnbao-ump/VieNeu-TTS-v3-Turbo",
+  "model_revision": "61b85e3d937fbbacb387714180e8182823512523",
+  "runtime_revision": "a37952907cd2e30e4105faee9f2c2abd22e9f5c2",
+  "codec_revision": "6aa02b01e445cc585582cf0ba480bc3ea6c8dd68",
+  "variants": {
+    "original": {
+      "denoise": false,
+      "enrollment_ms": 22108.606937999866,
+      "codes_shape": [
+        100,
+        16
+      ],
+      "speaker_emb_shape": [
+        192
+      ],
+      "profile_load_ms": 1.7510349998701713,
+      "inference_ms": 643.6069709998264,
+      "audio_seconds": 3.76
+    },
+    "denoised": {
+      "denoise": true,
+      "enrollment_ms": 5929.220058999817,
+      "codes_shape": [
+        100,
+        16
+      ],
+      "speaker_emb_shape": [
+        192
+      ],
+      "profile_load_ms": 1.058117999946262,
+      "inference_ms": 664.8762800000441,
+      "audio_seconds": 4.0
+    }
+  },
+  "enrollment_startup_ms": 10082.120237999789,
+  "inference_restart_ms": 10136.252727999818,
+  "gpu": {
+    "name": "Tesla T4",
+    "memory_total_mib": 15360,
+    "peak_memory_used_mib": 1835,
+    "peak_utilization_percent": 99,
+    "sample_count": 54
+  }
+}

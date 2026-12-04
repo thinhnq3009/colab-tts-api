@@ -4,7 +4,7 @@ import socket
 import uuid
 from dataclasses import dataclass, field
 
-from shared.voices import LEGACY_PRESETS, PRESETS
+from shared.voices import CLONE_ID, LEGACY_PRESETS, PRESETS, TENANT_ID
 
 
 DEFAULT_MODEL = "pnnbao-ump/VieNeu-TTS-v3-Turbo"
@@ -58,6 +58,24 @@ class WorkerSettings:
     model_device: str = "cuda"
     onnx_threads: int = 2
     warmup_text: str = "Xin chào các bạn!"
+    enable_enrollment: bool = False
+    enable_clone_playback: bool = False
+    allow_shared_enrollment: bool = False
+    enable_voice_cleanup: bool = False
+    voice_storage_prefix: str = "voices"
+    voice_upload_max_bytes: int = 10 * 1_024 * 1_024
+    voice_reference_max_seconds: int = 30
+    voice_reference_timeout_ms: int = 15_000
+    clone_timeout_ms: int = 120_000
+    clone_lease_ms: int = 30_000
+    clone_max_attempts: int = 2
+    profile_cache_max_bytes: int = 8 * 1_024 * 1_024
+    profile_cache_max_entries: int = 64
+    profile_prewarm: tuple[str, ...] = ()
+
+    @property
+    def serves_playback(self) -> bool:
+        return not self.enable_enrollment or self.allow_shared_enrollment
 
     def __post_init__(self) -> None:
         if not self.redis_url or not self.bucket:
@@ -71,7 +89,16 @@ class WorkerSettings:
             raise ValueError("Voice and encoder profile revisions and the f/m presets are required")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9/_-]*", self.prefix):
             raise ValueError("S3_AUDIO_PREFIX must use letters, numbers, slashes, underscores or hyphens")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*", self.voice_storage_prefix):
+            raise ValueError("Invalid TTS_VOICE_STORAGE_PREFIX")
+        audio_path = self.prefix.rstrip("/") + "/"
+        voice_path = self.voice_storage_prefix + "/"
+        voice_role = self.enable_clone_playback or self.enable_enrollment or self.enable_voice_cleanup
+        if voice_role and (audio_path.startswith(voice_path) or voice_path.startswith(audio_path)):
+            raise ValueError("Voice storage prefix overlaps playback audio")
         if self.model_device == "cpu":
+            if self.enable_enrollment or self.enable_clone_playback:
+                raise ValueError("Voice cloning requires a compatible CUDA worker")
             if not self.namespace.endswith(":cpu") or not self.prefix.endswith("/audio/cpu"):
                 raise ValueError("CPU ONNX requires a namespace ending in :cpu and an S3 prefix ending in /audio/cpu")
             if self.voice_profile_version != ONNX_VOICE_PROFILE or self.codec_revision != ONNX_CODEC_REVISION:
@@ -88,6 +115,9 @@ class WorkerSettings:
             self.s3_read_timeout_ms, self.ffmpeg_timeout_ms, self.max_audio_seconds,
             self.max_audio_bytes, self.max_new_frames, self.max_chunk_chars, self.max_batch_size,
             self.model_startup_ms, self.inference_timeout_ms, self.model_shutdown_ms, self.onnx_threads,
+            self.voice_upload_max_bytes, self.voice_reference_max_seconds, self.voice_reference_timeout_ms,
+            self.clone_timeout_ms, self.clone_lease_ms, self.clone_max_attempts,
+            self.profile_cache_max_bytes, self.profile_cache_max_entries,
         )
         if min(limits) < 1 or self.babble_retries < 0:
             raise ValueError("Worker timing and resource limits must be positive")
@@ -97,6 +127,18 @@ class WorkerSettings:
             raise ValueError("TTS_WORKER_BLOCK_MS must be less than REDIS_SOCKET_TIMEOUT_MS")
         if self.reconnect_min_ms > self.reconnect_max_ms:
             raise ValueError("TTS_RECONNECT_MIN_MS must not exceed TTS_RECONNECT_MAX_MS")
+        if self.voice_reference_max_seconds > 30:
+            raise ValueError("TTS_VOICE_REFERENCE_MAX_SECONDS must not exceed 30")
+        if self.enable_clone_playback and not self.serves_playback:
+            raise ValueError("Clone playback and enrollment require explicit shared playback")
+        if self.profile_prewarm and not self.enable_clone_playback:
+            raise ValueError("TTS_VOICE_PROFILE_PREWARM requires clone playback")
+        if len(self.profile_prewarm) > self.profile_cache_max_entries:
+            raise ValueError("Profile prewarm entries exceed the cache capacity")
+        for entry in self.profile_prewarm:
+            tenant, _, voice_id = entry.partition("/")
+            if not TENANT_ID.fullmatch(tenant) or not CLONE_ID.fullmatch(voice_id):
+                raise ValueError("TTS_VOICE_PROFILE_PREWARM entries must be tenant/clone-UUID")
 
     @classmethod
     def from_env(cls) -> "WorkerSettings":
@@ -105,6 +147,12 @@ class WorkerSettings:
                 return int(os.getenv(name, str(default)))
             except ValueError:
                 raise ValueError(f"{name} must be an integer") from None
+
+        def flag(name: str) -> bool:
+            value = os.getenv(name, "false").lower()
+            if value not in {"true", "false", "1", "0"}:
+                raise ValueError(f"{name} must be true or false")
+            return value in {"true", "1"}
 
         defaults = cls(redis_url="redis://localhost", bucket="placeholder")
         label = os.getenv("WORKER_ID") or socket.gethostname()
@@ -153,4 +201,28 @@ class WorkerSettings:
             model_device=os.getenv("VIENEU_DEVICE", defaults.model_device),
             onnx_threads=integer("VIENEU_ONNX_THREADS", defaults.onnx_threads),
             warmup_text=os.getenv("VIENEU_WARMUP_TEXT", defaults.warmup_text),
+            enable_enrollment=flag("TTS_WORKER_ENABLE_ENROLLMENT"),
+            enable_clone_playback=flag("TTS_WORKER_ENABLE_CLONE_PLAYBACK"),
+            allow_shared_enrollment=flag("TTS_WORKER_ALLOW_SHARED_ENROLLMENT"),
+            enable_voice_cleanup=flag("TTS_WORKER_ENABLE_VOICE_CLEANUP"),
+            voice_storage_prefix=os.getenv("TTS_VOICE_STORAGE_PREFIX", defaults.voice_storage_prefix).strip("/"),
+            voice_upload_max_bytes=integer("TTS_VOICE_UPLOAD_MAX_BYTES", defaults.voice_upload_max_bytes),
+            voice_reference_max_seconds=integer(
+                "TTS_VOICE_REFERENCE_MAX_SECONDS", defaults.voice_reference_max_seconds,
+            ),
+            voice_reference_timeout_ms=integer(
+                "TTS_VOICE_REFERENCE_TIMEOUT_MS", defaults.voice_reference_timeout_ms,
+            ),
+            clone_timeout_ms=integer("TTS_VOICE_CLONE_TIMEOUT_MS", defaults.clone_timeout_ms),
+            clone_lease_ms=integer("TTS_VOICE_CLONE_LEASE_MS", defaults.clone_lease_ms),
+            clone_max_attempts=integer("TTS_VOICE_CLONE_MAX_ATTEMPTS", defaults.clone_max_attempts),
+            profile_cache_max_bytes=integer(
+                "TTS_VOICE_PROFILE_CACHE_MAX_BYTES", defaults.profile_cache_max_bytes,
+            ),
+            profile_cache_max_entries=integer(
+                "TTS_VOICE_PROFILE_CACHE_MAX_ENTRIES", defaults.profile_cache_max_entries,
+            ),
+            profile_prewarm=tuple(filter(None, (
+                entry.strip() for entry in os.getenv("TTS_VOICE_PROFILE_PREWARM", "").split(",")
+            ))),
         )

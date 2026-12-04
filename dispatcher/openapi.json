@@ -35,6 +35,296 @@
               }
             }
           }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/tts/voices/clone": {
+      "post": {
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "Create or replay a voice upload request",
+        "operationId": "initiate_api_tts_voices_clone_post",
+        "security": [
+          {
+            "VoiceAdmin": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InitVoiceResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Bearer credentials required."
+          },
+          "403": {
+            "description": "Tenant voice administrator scope required."
+          },
+          "404": {
+            "description": "Voice unavailable to this tenant, or cloning disabled."
+          },
+          "503": {
+            "description": "Redis or S3 unavailable."
+          },
+          "409": {
+            "description": "Current voice, idempotency key or reference metadata conflicts with the request."
+          },
+          "429": {
+            "description": "Enrollment quota or rate limit exceeded."
+          },
+          "400": {
+            "description": "Invalid metadata, consent or idempotency key."
+          },
+          "413": {
+            "description": "Declared reference exceeds allowed size."
+          },
+          "415": {
+            "description": "Reference type must be WAV or MP3."
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "title": "Name",
+                    "type": "string"
+                  },
+                  "content_type": {
+                    "title": "Content Type",
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "title": "Size Bytes",
+                    "type": "integer"
+                  },
+                  "sha256": {
+                    "title": "Sha256",
+                    "type": "string"
+                  },
+                  "denoise": {
+                    "default": true,
+                    "title": "Denoise",
+                    "type": "boolean"
+                  },
+                  "consent_confirmed": {
+                    "title": "Consent Confirmed",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "content_type",
+                  "size_bytes",
+                  "sha256",
+                  "consent_confirmed"
+                ],
+                "title": "InitMetadata",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tts/voices/{voice_id}/complete": {
+      "post": {
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "Verify the uploaded reference and queue enrollment",
+        "operationId": "complete_api_tts_voices__voice_id__complete_post",
+        "security": [
+          {
+            "VoiceAdmin": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "voice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Voice Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompleteVoiceResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Bearer credentials required."
+          },
+          "403": {
+            "description": "Tenant voice administrator scope required."
+          },
+          "404": {
+            "description": "Voice unavailable to this tenant, or cloning disabled."
+          },
+          "503": {
+            "description": "Redis or S3 unavailable."
+          },
+          "409": {
+            "description": "Current voice, idempotency key or reference metadata conflicts with the request."
+          },
+          "429": {
+            "description": "Enrollment quota or rate limit exceeded."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tts/voices/{voice_id}": {
+      "get": {
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "Read voice enrollment status",
+        "operationId": "status_api_tts_voices__voice_id__get",
+        "security": [
+          {
+            "VoiceAdmin": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "voice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Voice Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Bearer credentials required."
+          },
+          "403": {
+            "description": "Tenant voice administrator scope required."
+          },
+          "404": {
+            "description": "Voice unavailable to this tenant, or cloning disabled."
+          },
+          "503": {
+            "description": "Redis or S3 unavailable."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "Tombstone a voice and schedule artifact cleanup",
+        "operationId": "remove_api_tts_voices__voice_id__delete",
+        "security": [
+          {
+            "VoiceAdmin": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "voice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Voice Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Bearer credentials required."
+          },
+          "403": {
+            "description": "Tenant voice administrator scope required."
+          },
+          "404": {
+            "description": "Voice unavailable to this tenant, or cloning disabled."
+          },
+          "503": {
+            "description": "Redis or S3 unavailable."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -108,6 +398,9 @@
           "401": {
             "description": "Invalid or missing API key."
           },
+          "404": {
+            "description": "The reserved clone slug is invalid, unavailable to this tenant, deleted, or disabled."
+          },
           "413": {
             "description": "Query exceeds the configured byte limit."
           },
@@ -155,7 +448,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Voice slug from GET /api/tts/voices or a legacy alias. Defaults to server voice."
+            "description": "Voice slug from GET /api/tts/voices or a legacy alias. Reserved clone slugs require a ready voice."
           },
           {
             "name": "hype",
@@ -170,10 +463,259 @@
     }
   },
   "components": {
+    "schemas": {
+      "CompleteVoiceResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "upload_pending",
+              "queued",
+              "cloning",
+              "ready",
+              "failed",
+              "expired",
+              "deleted"
+            ],
+            "title": "Status"
+          },
+          "retry_after_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry After Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "status"
+        ],
+        "title": "CompleteVoiceResponse"
+      },
+      "DirectUploadForm": {
+        "properties": {
+          "method": {
+            "type": "string",
+            "const": "POST",
+            "title": "Method"
+          },
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "fields": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Fields"
+          },
+          "expires_in": {
+            "type": "integer",
+            "title": "Expires In"
+          }
+        },
+        "type": "object",
+        "required": [
+          "method",
+          "url",
+          "fields",
+          "expires_in"
+        ],
+        "title": "DirectUploadForm"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "InitVoiceResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "upload_pending",
+              "queued",
+              "cloning",
+              "ready",
+              "failed",
+              "expired",
+              "deleted"
+            ],
+            "title": "Status"
+          },
+          "upload": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DirectUploadForm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "slug",
+          "status"
+        ],
+        "title": "InitVoiceResponse"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "VoiceStatusResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "upload_pending",
+              "queued",
+              "cloning",
+              "ready",
+              "failed",
+              "expired",
+              "deleted"
+            ],
+            "title": "Status"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "slug",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "VoiceStatusResponse"
+      }
+    },
     "securitySchemes": {
       "HTTPBearer": {
         "type": "http",
         "description": "Required when TTS_API_KEY is configured. A trusted same-origin proxy can authenticate the browser separately and inject this header upstream.",
+        "scheme": "bearer"
+      },
+      "VoiceAdmin": {
+        "type": "http",
+        "description": "Tenant-scoped voice administrator.",
         "scheme": "bearer"
       }
     }

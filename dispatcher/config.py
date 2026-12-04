@@ -1,8 +1,9 @@
+import json
 import os
 import re
 from dataclasses import dataclass
 
-from shared.voices import LEGACY_PRESETS, PRESETS
+from shared.voices import LEGACY_PRESETS, PRESETS, TENANT_ID, compatibility
 
 
 LEGACY_VOICES = {
@@ -20,6 +21,25 @@ def _integer(name: str, default: int, minimum: int = 1, maximum: int | None = No
     if value < minimum or (maximum is not None and value > maximum):
         raise ValueError(f"Invalid {name}")
     return value
+
+
+def _flag(name: str) -> bool:
+    value = os.getenv(name, "false").strip().lower()
+    if value not in {"true", "false", "1", "0"}:
+        raise ValueError(f"Invalid {name}")
+    return value in {"true", "1"}
+
+
+def _tenant_keys() -> tuple[tuple[str, str, str], ...]:
+    try:
+        tenants = json.loads(os.getenv("TTS_VOICE_TENANT_KEYS", "{}"))
+        if not isinstance(tenants, dict) or len(tenants) > 32:
+            raise ValueError()
+        if any(not isinstance(keys, dict) or keys.keys() != {"playback", "admin"} for keys in tenants.values()):
+            raise ValueError()
+        return tuple((tenant, keys["playback"], keys["admin"]) for tenant, keys in tenants.items())
+    except (ValueError, TypeError):
+        raise ValueError("Invalid TTS_VOICE_TENANT_KEYS") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +73,21 @@ class Settings:
     voice_profile_version: str = "vi-presets-v1"
     encoder_revision: str = "ffmpeg-mp3-v1"
     pitch: float = 1.06
+    audio_prefix: str = "tts/audio"
+    voice_clone_enabled: bool = False
+    voice_clone_admin_secret: str = ""
+    voice_tenant: str = "default"
+    voice_tenant_keys: tuple[tuple[str, str, str], ...] = ()
+    voice_storage_prefix: str = "voices"
+    voice_upload_max_bytes: int = 10 * 1024 * 1024
+    voice_upload_ttl_seconds: int = 300
+    voice_upload_window_seconds: int = 900
+    voice_idempotency_ttl_seconds: int = 86_400
+    voice_clone_job_ttl_ms: int = 600_000
+    voice_clone_queue_cap: int = 64
+    voice_clone_per_tenant_cap: int = 16
+    voice_resource_per_tenant_cap: int = 128
+    voice_create_per_minute: int = 16
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[-_A-Za-z0-9:.]{1,128}", self.namespace):
@@ -65,6 +100,42 @@ class Settings:
             raise ValueError("TTS_PITCH must describe a ratio between 0.5 and 2")
         if self.s3_addressing_style not in {"auto", "path", "virtual"}:
             raise ValueError("Invalid S3_ADDRESSING_STYLE")
+        if not TENANT_ID.fullmatch(self.voice_tenant):
+            raise ValueError("Invalid TTS_VOICE_TENANT")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", self.voice_storage_prefix):
+            raise ValueError("Invalid TTS_VOICE_STORAGE_PREFIX")
+        if len(self.voice_storage_prefix) > 256:
+            raise ValueError("Invalid TTS_VOICE_STORAGE_PREFIX")
+        audio_path = self.audio_prefix.rstrip("/") + "/"
+        voice_path = self.voice_storage_prefix + "/"
+        if self.voice_clone_enabled and (audio_path.startswith(voice_path) or voice_path.startswith(audio_path)):
+            raise ValueError("Voice storage prefix overlaps playback audio")
+        if not (1 <= self.voice_upload_ttl_seconds <= min(self.voice_upload_window_seconds, 300)
+                and self.voice_upload_window_seconds <= self.voice_idempotency_ttl_seconds):
+            raise ValueError("Invalid voice upload window or idempotency TTL")
+        if not 1 <= self.voice_upload_max_bytes <= 10 * 1024 * 1024:
+            raise ValueError("Invalid TTS_VOICE_UPLOAD_MAX_BYTES")
+        if len(self.voice_tenant_keys) > 32:
+            raise ValueError("Too many voice tenants")
+        tenants = {self.voice_tenant}
+        configured_tokens = [token for token in (self.api_key, self.voice_clone_admin_secret) if token]
+        for tenant, playback_token, admin_token in self.voice_tenant_keys:
+            if not TENANT_ID.fullmatch(tenant) or tenant in tenants:
+                raise ValueError("Invalid or duplicate voice tenant")
+            if not all(isinstance(token, str) and token for token in (playback_token, admin_token)):
+                raise ValueError("Missing voice tenant credentials")
+            tenants.add(tenant)
+            configured_tokens.extend((playback_token, admin_token))
+        if len(set(configured_tokens)) != len(configured_tokens):
+            raise ValueError("Ambiguous voice credentials")
+        if min(self.voice_clone_job_ttl_ms, self.voice_clone_queue_cap, self.voice_clone_per_tenant_cap,
+               self.voice_resource_per_tenant_cap, self.voice_create_per_minute) <= 0:
+            raise ValueError("Invalid voice enrollment quota or deadline")
+
+    @property
+    def voice_compatibility(self) -> str:
+        return compatibility(self.model, self.model_revision, self.runtime_revision,
+                             self.codec_revision, self.voice_profile_version)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -78,6 +149,7 @@ class Settings:
             redis_socket_timeout_ms=_integer("REDIS_SOCKET_TIMEOUT_MS", defaults.redis_socket_timeout_ms),
             redis_max_connections=_integer("REDIS_MAX_CONNECTIONS", defaults.redis_max_connections),
             bucket=os.getenv("S3_BUCKET", defaults.bucket),
+            audio_prefix=os.getenv("S3_AUDIO_PREFIX", defaults.audio_prefix),
             region=os.getenv("S3_REGION", defaults.region),
             endpoint=os.getenv("S3_ENDPOINT_URL") or None,
             s3_addressing_style=os.getenv("S3_ADDRESSING_STYLE", defaults.s3_addressing_style),
@@ -105,4 +177,18 @@ class Settings:
             voice_profile_version=os.getenv("VOICE_PROFILE_VERSION", defaults.voice_profile_version),
             encoder_revision=os.getenv("TTS_ENCODER_REVISION", defaults.encoder_revision),
             pitch=1 + float(pitch[:-1]) / 100 if pitch.endswith("%") else float(pitch),
+            voice_clone_enabled=_flag("TTS_VOICE_CLONE_ENABLED"),
+            voice_clone_admin_secret=os.getenv("TTS_VOICE_CLONE_ADMIN_SECRET", ""),
+            voice_tenant=os.getenv("TTS_VOICE_TENANT", defaults.voice_tenant),
+            voice_tenant_keys=_tenant_keys(),
+            voice_storage_prefix=os.getenv("TTS_VOICE_STORAGE_PREFIX", defaults.voice_storage_prefix).strip("/"),
+            voice_upload_max_bytes=_integer("TTS_VOICE_UPLOAD_MAX_BYTES", defaults.voice_upload_max_bytes),
+            voice_upload_ttl_seconds=_integer("TTS_VOICE_UPLOAD_TTL_SECONDS", defaults.voice_upload_ttl_seconds),
+            voice_upload_window_seconds=_integer("TTS_VOICE_UPLOAD_WINDOW_SECONDS", defaults.voice_upload_window_seconds),
+            voice_idempotency_ttl_seconds=_integer("TTS_VOICE_IDEMPOTENCY_TTL_SECONDS", defaults.voice_idempotency_ttl_seconds),
+            voice_clone_job_ttl_ms=_integer("TTS_VOICE_CLONE_JOB_TTL_MS", defaults.voice_clone_job_ttl_ms),
+            voice_clone_queue_cap=_integer("TTS_VOICE_CLONE_QUEUE_CAP", defaults.voice_clone_queue_cap),
+            voice_clone_per_tenant_cap=_integer("TTS_VOICE_CLONE_PER_TENANT_CAP", defaults.voice_clone_per_tenant_cap),
+            voice_resource_per_tenant_cap=_integer("TTS_VOICE_RESOURCE_PER_TENANT_CAP", defaults.voice_resource_per_tenant_cap),
+            voice_create_per_minute=_integer("TTS_VOICE_CREATE_PER_MINUTE", defaults.voice_create_per_minute),
         )

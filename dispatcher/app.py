@@ -1,5 +1,4 @@
 import asyncio
-import secrets
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated
@@ -15,11 +14,14 @@ from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
 from shared.queue import Queue
-from shared.voices import LEGACY_PRESETS, PRESETS
+from shared.voice_registry import VoiceRegistry
+from shared.voices import CLONE_ID, CLONE_PREFIX, LEGACY_PRESETS, PRESETS, VoiceRef, clone_playback_namespace
 
 from .config import Settings
 from .contract import cache_digest, playback_parameters
 from .signing import S3Signer, SigningUnavailable
+from .voice_routes import VoiceAuth, voice_routes
+from .voice_storage import VoiceStorage
 from .waiters import Notifications
 
 
@@ -42,6 +44,7 @@ PLAYBACK_RESPONSES = {
     },
     400: {"description": "Missing or whitespace-only text.", "content": {"text/plain": {}}},
     401: {"description": "Invalid or missing API key."},
+    404: {"description": "The reserved clone slug is invalid, unavailable to this tenant, deleted, or disabled."},
     413: {"description": "Query exceeds the configured byte limit."},
     429: {
         "description": "Queue or HTTP waiter limit reached.",
@@ -69,7 +72,7 @@ PLAYBACK_PARAMETERS = [
         "name": "v",
         "in": "query",
         "schema": {"type": "string"},
-        "description": "Voice slug from GET /api/tts/voices or a legacy alias. Defaults to server voice.",
+        "description": "Voice slug from GET /api/tts/voices or a legacy alias. Reserved clone slugs require a ready voice.",
     },
     {
         "name": "hype",
@@ -90,8 +93,11 @@ def create_app(
     *,
     redis_client: Redis | None = None,
     signer: Callable[[str], Awaitable[str]] | None = None,
+    voice_storage: VoiceStorage | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    voice_auth = VoiceAuth(settings)
+    voice_compat = settings.voice_compatibility
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -122,6 +128,21 @@ def create_app(
             app.state.cache_lookups = 0
             notifications.start()
             stack.push_async_callback(notifications.close)
+            if settings.voice_clone_enabled:
+                app.state.voice_registry = VoiceRegistry(redis, settings.namespace)
+                app.state.clone_queue = Queue(redis, clone_playback_namespace(settings.namespace, voice_compat))
+                clone_notifications = Notifications(
+                    app.state.clone_queue, redis, settings.reconcile_ms, settings.subscriber_reconnect_ms,
+                )
+                app.state.clone_notifications = clone_notifications
+                clone_notifications.start()
+                stack.push_async_callback(clone_notifications.close)
+                if voice_storage is None:
+                    metadata_s3 = await asyncio.to_thread(S3Signer, settings, metadata=True)
+                    stack.push_async_callback(metadata_s3.close)
+                    app.state.voice_storage = VoiceStorage(metadata_s3)
+                else:
+                    app.state.voice_storage = voice_storage
             yield
 
     app = FastAPI(
@@ -131,11 +152,16 @@ def create_app(
         lifespan=lifespan,
     )
     if settings.cors_origins:
+        methods = ["GET", "HEAD"]
+        cors_headers = ["Authorization", "Range"]
+        if settings.voice_clone_enabled:
+            methods.extend(("POST", "DELETE"))
+            cors_headers.extend(("Content-Type", "Idempotency-Key"))
         app.add_middleware(
             CORSMiddleware,
             allow_origins=settings.cors_origins,
-            allow_methods=["GET", "HEAD"],
-            allow_headers=["Authorization", "Range"],
+            allow_methods=methods,
+            allow_headers=cors_headers,
             expose_headers=["X-Request-Id", "X-TTS-Cache", "Retry-After"],
         )
 
@@ -144,14 +170,29 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/api/tts/voices", summary="List enabled voice slugs for playback")
-    async def list_voices():
+    async def list_voices(
+        request: Request,
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    ):
         voices = [{"name": name, "slug": slug} for slug, name in PRESETS.items()
                   if slug in settings.enabled_voices]
         for alias in sorted(settings.enabled_voices - PRESETS.keys()):
             preset = LEGACY_PRESETS.get(alias)
             if preset not in settings.enabled_voices:
                 voices.append({"name": PRESETS.get(preset, alias), "slug": alias})
-        return {"default": settings.default_voice, "voices": voices}
+        if not settings.voice_clone_enabled:
+            return {"default": settings.default_voice, "voices": voices}
+        tenant, _ = voice_auth.identify(credentials)
+        if tenant is not None:
+            try:
+                voices.extend(await request.app.state.voice_registry.list_ready(tenant, voice_compat))
+            except (RedisError, OSError, TimeoutError):
+                return JSONResponse({"error": "Voice registry unavailable"}, status_code=503,
+                                    headers={"Cache-Control": "no-store"})
+        return JSONResponse({"default": settings.default_voice, "voices": voices},
+                            headers={"Cache-Control": "no-store", "Vary": "Authorization"})
+
+    app.include_router(voice_routes(settings, voice_auth))
 
     @app.get("/health/ready", responses={503: {"description": "Redis unavailable."}})
     async def ready(request: Request):
@@ -163,7 +204,7 @@ def create_app(
         return {"status": "ok", "workers_available": available}
 
     playback_schema = {"parameters": PLAYBACK_PARAMETERS}
-    if not settings.api_key:
+    if not voice_auth.playback_required:
         playback_schema["security"] = [{}]
 
     @app.get(
@@ -186,10 +227,8 @@ def create_app(
         def busy() -> JSONResponse:
             return error(429, "TTS busy", {"Retry-After": str(settings.retry_after_seconds)})
 
-        if settings.api_key and (
-            credentials is None
-            or not secrets.compare_digest(credentials.credentials.encode("utf-8"), settings.api_key.encode("utf-8"))
-        ):
+        tenant, _ = voice_auth.identify(credentials)
+        if voice_auth.playback_required and tenant is None:
             return error(401, "Unauthorized", {"WWW-Authenticate": "Bearer"})
         query = request.scope["query_string"]
         if len(query) > settings.max_query_bytes:
@@ -197,26 +236,70 @@ def create_app(
         payload = playback_parameters(query, settings)
         if not payload["text"]:
             return PlainTextResponse("Thiếu text", status_code=400, headers=headers)
-        if payload["voice"] not in settings.enabled_voices:
+        voice_id = payload["voice"]
+        is_clone = voice_id.startswith(CLONE_PREFIX)
+        if is_clone and (not settings.voice_clone_enabled or tenant is None or not CLONE_ID.fullmatch(voice_id)):
+            return error(404, "Voice not found")
+        if not is_clone and voice_id not in settings.enabled_voices:
             return error(503, "Voice unavailable")
 
         state = request.app.state
-        digest = cache_digest(settings.namespace, payload)
         deadline = asyncio.get_running_loop().time() + settings.timeout_ms / 1_000
+        voice_ref: VoiceRef | None = None
 
-        async def redirect(key: str, cache: str) -> RedirectResponse:
-            if not key:
+        async def check_voice() -> VoiceRef | JSONResponse:
+            record = await state.voice_registry.get(tenant, voice_id)
+            if not record or record["status"] == "deleted":
+                return error(404, "Voice not found")
+            if record["status"] != "ready" or record["compatibility"] != voice_compat:
+                pending = record["status"] in {"upload_pending", "queued", "cloning"}
+                return error(503, "Voice unavailable",
+                             {"Retry-After": str(settings.retry_after_seconds)} if pending else None)
+            return VoiceRef.from_record(tenant, record)
+
+        async def redirect(key: str, cache: str) -> Response:
+            if not key or (settings.voice_clone_enabled and key.startswith(settings.voice_storage_prefix + "/")):
                 raise SigningUnavailable()
+            invalid = await recheck_voice()
+            if invalid is not None:
+                return invalid
             url = await state.sign(key)
+            invalid = await recheck_voice()
+            if invalid is not None:
+                return invalid
             return RedirectResponse(url, status_code=302, headers={**headers, "X-TTS-Cache": cache})
 
+        async def recheck_voice() -> JSONResponse | None:
+            if voice_ref is not None:
+                current = await check_voice()
+                if isinstance(current, JSONResponse):
+                    return current
+                if current != voice_ref:
+                    return error(503, "Voice unavailable")
+            return None
+
         async def dispatch() -> Response:
+            nonlocal voice_ref
+            queue = state.queue
+            completion = state.notifications
+            if is_clone:
+                resolved = await check_voice()
+                if isinstance(resolved, JSONResponse):
+                    return resolved
+                voice_ref = resolved
+                payload.update(voice_ref.playback_fields())
+                queue = state.clone_queue
+                completion = state.clone_notifications
+            partition = settings.namespace
+            if tenant is not None and tenant != settings.voice_tenant:
+                partition = f"{partition}:{tenant}"
+            digest = cache_digest(partition, payload)
             if state.waiters >= min(settings.max_waiters, settings.max_tenant_waiters):
                 if state.cache_lookups >= settings.signing_concurrency:
                     return busy()
                 state.cache_lookups += 1
                 try:
-                    cached = await state.queue.cached(digest)
+                    cached = await queue.cached(digest)
                     if asyncio.current_task().cancelling():
                         raise asyncio.CancelledError
                     if cached:
@@ -228,7 +311,7 @@ def create_app(
             state.waiters += 1
             try:
                 remaining_ms = max(1, int((deadline - asyncio.get_running_loop().time()) * 1_000))
-                kind, value = await state.queue.submit(digest, payload, remaining_ms, settings.queue_cap)
+                kind, value = await queue.submit(digest, payload, remaining_ms, settings.queue_cap)
                 if asyncio.current_task().cancelling():
                     raise asyncio.CancelledError
                 if kind == "hit":
@@ -240,10 +323,13 @@ def create_app(
                 if kind not in {"queued", "joined"}:
                     return error(503, "TTS unavailable")
 
-                result = await state.notifications.wait(value)
+                result = await completion.wait(value)
                 terminal = result.get("state")
                 if terminal == "succeeded":
                     return await redirect(result.get("object_key", ""), "MISS")
+                invalid = await recheck_voice()
+                if invalid is not None:
+                    return invalid
                 if terminal == "expired":
                     return error(504, "TTS deadline expired")
                 if terminal == "failed":

@@ -15,15 +15,23 @@ from pathlib import Path
 REDIS_UID = 999
 
 CONNECTION_COMMANDS = "ping client|setinfo hello"
-SCRIPT_COMMANDS = "evalsha script|load time hget hset hdel get del zrem xack xdel publish zcard"
-DISPATCHER_COMMANDS = "hgetall xgroup|create subscribe unsubscribe zrangebyscore zremrangebyscore zcount xadd pexpire set zadd"
-WORKER_COMMANDS = "xgroup|create xreadgroup xautoclaim xclaim hmget hincrby zremrangebyscore set zadd"
+SCRIPT_COMMANDS = (
+    "evalsha script|load time hget hmget hgetall hset hdel get del zrem xack xdel "
+    "publish zcard zrangebyscore zremrangebyscore srem zadd set pexpire"
+)
+DISPATCHER_COMMANDS = (
+    "xgroup|create subscribe unsubscribe zcount xadd zrange scard sadd incr"
+)
+WORKER_COMMANDS = "xgroup|create xreadgroup xautoclaim xclaim hincrby"
 
 
 def redis_acl(namespace, dispatcher_password, worker_password, health_password):
     def rule(name, password, commands, scoped=True):
         digest = hashlib.sha256(password.encode()).hexdigest()
-        namespace_permissions = f" ~{namespace}:* &{namespace}:done" if scoped else ""
+        namespace_permissions = (
+            f" ~{namespace}:* &{namespace}:done &{namespace}:voice-playback:*:done &{namespace}:voice-clone:done"
+            if scoped else ""
+        )
         permissions = " ".join(f"+{command}" for command in commands.split())
         return f"user {name} on #{digest} resetkeys resetchannels -@all{namespace_permissions} {permissions}"
 
@@ -86,6 +94,7 @@ def init_runtime(options):
         )
         write_file(staging / "dispatcher.env", (
             f"TTS_API_KEY={api_key}\n"
+            f"S3_AUDIO_PREFIX={options.audio_prefix}\n"
             f"TTS_CORS_ORIGINS={options.cors_origins}\n"
             f"REDIS_URL=rediss://dispatcher:{dispatcher_password}@{hostname}:6380/0"
             "?ssl_check_hostname=true&ssl_ca_certs=/run/redis-ca.pem\n"

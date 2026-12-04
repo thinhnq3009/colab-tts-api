@@ -72,10 +72,36 @@ await new Audio(url.href).play();
 | --- | --- |
 | `text` | Trim như JavaScript, giữ 1.500 đơn vị UTF-16 đầu tiên. Rỗng trả `400 text/plain` với `Thiếu text`. |
 | `rate` | `Number(value) \|\| 1`, giới hạn 0,5–1,5. |
-| `v` | Lấy `slug` từ `GET /api/tts/voices`, ví dụ `v=thuy-dung`. Alias cũ `f` và `m` vẫn chọn Trúc Ly và Xuân Vĩnh theo cấu hình mặc định. Thiếu hoặc alias lạ dùng giọng mặc định. |
+| `v` | Lấy `slug` từ `GET /api/tts/voices`, ví dụ `v=thuy-dung`. Alias cũ `f` và `m` vẫn chọn Trúc Ly và Xuân Vĩnh theo cấu hình mặc định. Thiếu hoặc alias lạ dùng giọng mặc định. Tiền tố `clone-` dành riêng cho profile và luôn được kiểm tra. |
 | `hype` | Chuỗi `1` tăng gain 40%. Pitch lấy từ ENV, mặc định +6%. |
 
 Cache hit trả `X-TTS-Cache: HIT`. Request mới và request tham gia cùng job trả `MISS`. Mọi redirect có `Cache-Control: no-store`, `X-Request-Id` và URL mới ký. Lỗi tổng hợp trả `500 {"error":"TTS failed"}`. Hết chỗ chờ hoặc queue đầy trả `429` kèm `Retry-After`; lỗi phụ thuộc trả `503`; hết deadline trả `504`. Mở `/docs` hoặc `/openapi.json` trên dispatcher, hoặc xem bản tĩnh ở `dispatcher/openapi.json`.
+
+## Tạo và dùng giọng clone
+
+Admin tạo profile một lần từ bản thu đã được chủ giọng cho phép. Chọn 3–10 giây giọng nói sạch của một người. Dùng WAV hoặc MP3, tối đa 10 MiB và 30 giây theo cấu hình mặc định. SDK đã pin cắt khoảng im lặng ở hai đầu và dùng tối đa 8 giây còn lại. Chọn `denoise=false` nếu muốn giữ nguyên bản thu sạch. Chỉ dùng giọng theo phạm vi được đồng ý và cấm mạo danh để đánh lừa người nghe.
+
+| Yêu cầu | Kết quả |
+| --- | --- |
+| `POST /api/tts/voices/clone` | Bearer admin và header `Idempotency-Key`. Gửi JSON gồm `name`, `content_type` (`audio/wav` hoặc `audio/mpeg`), `size_bytes`, `sha256` (64 ký tự hex thường), `denoise` và `consent_confirmed: true`. Trả 201 cùng `id`, `slug`, `status` và form S3. Cùng key và metadata trả lại resource đã tạo. Đổi metadata với cùng key trả 409. |
+| POST đến `upload.url` | Gửi multipart gồm toàn bộ `upload.fields` và trường `file` cuối cùng chứa đúng bytes đã băm. Form có hạn mặc định 5 phút. Bearer admin chỉ dùng với dispatcher. |
+| `POST /api/tts/voices/{id}/complete` | Dùng bearer admin. Dispatcher kiểm tra HEAD trên key đã cấp, ghi lại phiên bản/ETag và xếp một job. Trả 202 khi đã vào queue. |
+| `GET /api/tts/voices/{id}` | Dùng bearer admin để poll theo `Retry-After`. Chuỗi trạng thái thông thường là `upload_pending → queued → cloning → ready`. Trạng thái cuối khác gồm `failed`, `expired`, `deleted`. Lỗi enrollment có `error_code`. |
+| `GET /api/tts/voices` | Giữ nguyên `{default, voices: [{name, slug}]}`. Dùng bearer playback của tenant để xem các giọng clone READY của mình. |
+| `GET /api/tts?text=Xin%20chào&v=clone-…` | Dùng bearer playback. Giọng READY trả 302 với MP3 đã ký theo hợp đồng cũ. ID lạ/đã xóa/khác tenant trả 404. Khi profile chưa sẵn sàng hoặc không có worker phù hợp cho một cache miss, API trả 503. |
+| `DELETE /api/tts/voices/{id}` | Dùng bearer admin. Trả 204, bỏ giọng khỏi danh sách và chặn ký URL mới. Gọi lại với cùng owner vẫn trả 204. |
+
+Ví dụ gửi file sau khi nhận JSON từ bước init trong Python với `httpx`:
+
+```python
+upload = init_response.json()["upload"]
+with open("reference.wav", "rb") as source:
+    response = httpx.post(upload["url"], data=upload["fields"],
+                          files={"file": ("reference.wav", source, "audio/wav")})
+    response.raise_for_status()
+```
+
+Tính năng tắt mặc định. Bật `TTS_VOICE_CLONE_ENABLED=true` và cấu hình bearer admin riêng trên dispatcher. Bật `TTS_WORKER_ENABLE_ENROLLMENT=true` trên một GPU CUDA chuyên enrollment, `TTS_WORKER_ENABLE_CLONE_PLAYBACK=true` trên các GPU playback, và `TTS_WORKER_ENABLE_VOICE_CLEANUP=true` trên worker có quyền dọn S3. Mỗi replica đọc cùng registry Redis và profile S3 riêng tư. Dùng `TTS_VOICE_PROFILE_PREWARM=tenant/clone-UUID` để nạp trước profile vào RAM của từng playback worker. Xem quy trình cấp quyền, backup, GC và rollback trong [runbook](deploy/README.md#voice-cloning).
 
 ## Redis và S3
 
@@ -123,4 +149,4 @@ python -m pytest -q -rs
 TTS_BENCH_SAMPLES=30 python -m pytest -q -s tests/test_playback_browser.py
 ```
 
-Kiểm tra số case skip khi máy thiếu công cụ. Benchmark dùng waveform tổng hợp xác định để đo dispatcher, Redis, encode, upload và thời điểm browser phát. Xem kết quả đã đo và phạm vi xác minh trong `VERIFICATION.md`. Bản triển khai tập trung vào playback đồng bộ và health endpoints; các API batch/prefetch/admin trong contract thuộc phần tùy chọn.
+Kiểm tra số case skip khi máy thiếu công cụ. Benchmark dùng waveform tổng hợp xác định để đo dispatcher, Redis, encode, upload và thời điểm browser phát. Xem kết quả đã đo và phạm vi xác minh trong [VERIFICATION.md](VERIFICATION.md).
