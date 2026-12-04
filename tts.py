@@ -17,7 +17,7 @@ import httpx
 ROOT = Path(__file__).resolve().parent
 HOST = "13.212.207.97"
 BASE = "https://tts.thinhnq.io.vn"
-NOTEBOOK = "https://colab.research.google.com/drive/1T2DAJ79q6J6-qjLpgAT6FAeTw-RO6TRW"
+NOTEBOOK = "https://colab.research.google.com/github/thinhnq3009/colab-tts-api/blob/master/notebooks/Colab_TTS_25_voices.ipynb"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o",
        "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=7", "-i",
        str(Path.home() / ".ssh/ec2-i-07177183d728a5a88"), "ubuntu@" + HOST]
