@@ -128,6 +128,7 @@ def init_runtime(options):
                 f"REDIS_URL=rediss://video-worker:{video_worker_password}@{options.redis_worker_host}:{options.redis_port}/0"
                 "?ssl_check_hostname=true\n"
                 f"{shared}"
+                f"S3_AUDIO_PREFIX={options.audio_prefix}\n"
                 "UAI_WORKER_ENABLED=1\n"
             ))
         staging.rename(runtime_dir)
