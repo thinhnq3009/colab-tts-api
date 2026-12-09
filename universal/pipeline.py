@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .config import PIPELINE
-from .media import blocking, extract_audio, extract_frames, probe, render
+from .media import blocking, extract_audio, extract_frames, extract_image, probe, probe_image, render
 
 LOG = logging.getLogger(__name__)
 YIELD = object()
@@ -17,6 +17,11 @@ class LeaseLost(RuntimeError):
 def cue(text, start, end, source, language, **extra):
     return {"text": text.strip(), "start_ms": start, "end_ms": end,
             "source": source, "language": language, **extra}
+
+
+def ocr_cue(lines, start, end, spec):
+    return cue(" ".join(line["text"] for line in lines), start, end, "ocr", spec["source_language"],
+               confidence=sum(line["confidence"] for line in lines)/len(lines), lines=lines, roi=spec["roi"])
 
 
 def merge_sources(ocr, stt):
@@ -91,6 +96,10 @@ class Pipeline:
     async def prepare(self, claim, path, model, batch):
         spec = claim.job["spec"]
         async with self.media.get(spec["media"]) as media:
+            content_type = spec["media"]["content_type"]
+            if content_type.startswith("image/"):
+                info = await blocking(probe_image, media, content_type)
+                return await self.output(claim, path, "media", info)
             info = await blocking(probe, media)
         mode = spec["source_mode"]
         if (mode != "stt" and not info["video"]) or (mode != "ocr" and not info["audio"]):
@@ -98,6 +107,13 @@ class Pipeline:
         return await self.output(claim, path, "media", info)
 
     async def ocr(self, claim, path, model, batch):
+        spec = claim.job["spec"]
+        if spec["media"]["content_type"].startswith("image/"):
+            async with self.media.get(spec["media"]) as media:
+                frame = await blocking(extract_image, media, path / "ocr.png", spec["roi"])
+            lines, = await model.run({"paths": [str(frame)], "language": spec["source_language"]})
+            rows = [ocr_cue(lines, 0, 1000, spec)] if lines else []
+            return await self.output(claim, path, "segments", rows)
         return await self.source(claim, path, model, batch, ocr=True)
 
     async def stt(self, claim, path, model, batch):
@@ -134,9 +150,7 @@ class Pipeline:
                 rows, results = results[:len(group)], results[len(group):]
                 if ocr:
                     segments = [
-                        cue(" ".join(line["text"] for line in lines), start + i*200,
-                            min(duration, start+(i+1)*200), "ocr", spec["source_language"],
-                            confidence=sum(line["confidence"] for line in lines)/len(lines), lines=lines, roi=spec["roi"])
+                        ocr_cue(lines, start+i*200, min(duration, start+(i+1)*200), spec)
                         for i, lines in enumerate(rows) if lines and start+i*200 < duration
                     ]
                 else:
@@ -175,8 +189,13 @@ class Pipeline:
         return await self.output(claim, path, "translation", result)
 
     async def tts(self, claim, path, model, batch):
+        if claim.job["spec"]["output"] == "audio":
+            text_path = await blocking(self.storage.pull, claim.job["spec"]["text_ref"], path / "input.txt")
+            audio_path = path / "speech.mp3"
+            _, = await self.synthesize(claim, path, model, [{"text": text_path.read_text(encoding="utf-8"),
+                                                            "path": str(audio_path)}])
+            return await blocking(self.storage.push, claim, audio_path, "speech.mp3", "audio/mpeg")
         cues = await self.read(claim.inputs["translate"], path)
-        options = claim.job["spec"].get("tts_options", {})
         checkpoints = claim.stage.get("checkpoints", {})
         pending = [row for row in cues if row["id"] not in checkpoints]
         if not pending:
@@ -184,19 +203,24 @@ class Pipeline:
         # Group by cue text size. Every slice is already scoped to one job and pinned voice.
         bucket = max(0, len(pending[0]["text"])-1) // 80
         todo = [row for row in pending if max(0, len(row["text"])-1)//80 == bucket][:batch]
+        items = [{"text": row["text"], "path": str(path / (row["id"] + ".mp3"))} for row in todo]
+        lengths = await self.synthesize(claim, path, model, items)
+        for row, item, length in zip(todo, items, lengths):
+            ref = await blocking(self.storage.push, claim, Path(item["path"]), row["id"] + ".mp3", "audio/mpeg")
+            await self.checkpoint(claim, row["id"], {"audio": ref, "duration_ms": length})
+        return YIELD
+
+    async def synthesize(self, claim, path, model, items):
         await model.load()
         voice, profile = await self.voices.materialize(claim, path)
         if not await self.queue.renew(claim, int(os.getenv("UAI_LEASE_MS", "45000"))):
             raise LeaseLost()
         await self.voices.check(claim)
-        items = [{"text": row["text"], "path": str(path / (row["id"] + ".mp3"))} for row in todo]
+        options = claim.job["spec"].get("tts_options", {})
         lengths = await model.run({"cues": items, "voice": voice, "profile": profile, **options})
         if len(lengths) != len(items):
             raise ValueError("tts_output_count")
-        for row, item, length in zip(todo, items, lengths):
-            ref = await blocking(self.storage.push, claim, Path(item["path"]), row["id"] + ".mp3", "audio/mpeg")
-            await self.checkpoint(claim, row["id"], {"audio": ref, "duration_ms": length})
-        return YIELD
+        return lengths
 
     async def render(self, claim, path, model, batch):
         await self.voices.check(claim)

@@ -13,7 +13,7 @@ class SigningUnavailable(Exception):
 
 
 class S3Signer:
-    def __init__(self, settings: Settings, *, metadata: bool = False):
+    def __init__(self, settings: Settings, *, metadata: bool = False, credentials: dict | None = None):
         if not settings.bucket:
             raise ValueError("S3_BUCKET is required")
         self.settings = settings
@@ -23,6 +23,7 @@ class S3Signer:
             region_name=settings.region,
             endpoint_url=settings.endpoint,
             config=Config(signature_version="s3v4", s3={"addressing_style": settings.s3_addressing_style}, **limits),
+            **(credentials or {}),
         )
         self.executor = ThreadPoolExecutor(max_workers=settings.signing_concurrency, thread_name_prefix="s3-sign")
         self.capacity = asyncio.Semaphore(settings.signing_concurrency)

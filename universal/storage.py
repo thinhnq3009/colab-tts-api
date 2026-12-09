@@ -1,9 +1,12 @@
 import base64
 import hashlib
+import io
 import json
 import logging
 import time
 from pathlib import Path
+
+from botocore.exceptions import ClientError
 
 from .config import MAX_BYTES
 from .queue import encode
@@ -59,14 +62,26 @@ class Storage:
         size = path.stat().st_size
         if not 0 < size <= MAX_BYTES:
             raise IntegrityError("artifact_size")
-        started = time.monotonic()
         sha = digest(path)
-        encoded = base64.b64encode(bytes.fromhex(sha)).decode("ascii")
         with path.open("rb") as body:
+            return self._put(body, key, size, sha, mime)
+
+    def put_input(self, key, payload, sha):
+        return self._put(io.BytesIO(payload), key, len(payload), sha, "text/plain; charset=utf-8",
+                         reuse=True)
+
+    def _put(self, body, key, size, sha, mime, *, reuse=False):
+        started = time.monotonic()
+        encoded = base64.b64encode(bytes.fromhex(sha)).decode("ascii")
+        try:
             uploaded = self.client.put_object(
                 Bucket=self.bucket, Key=key, Body=body, ContentLength=size, ContentType=mime,
                 ChecksumAlgorithm="SHA256", ChecksumSHA256=encoded, IfNoneMatch="*", ServerSideEncryption="AES256",
             )
+        except ClientError as error:
+            if not reuse or error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                raise
+            uploaded = {}
         version = uploaded.get("VersionId")
         pinned = {"VersionId": version} if version and version != "null" else {}
         head = self.client.head_object(Bucket=self.bucket, Key=key, ChecksumMode="ENABLED", **pinned)

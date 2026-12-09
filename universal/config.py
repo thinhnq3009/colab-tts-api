@@ -17,6 +17,18 @@ def flag(name):
     return os.getenv(name, "0") == "1"
 
 
+def dispatcher_credentials():
+    credentials = {field: os.getenv("UAI_" + field.upper()) for field in
+                   ("aws_access_key_id", "aws_secret_access_key", "aws_session_token")}
+    if not any(credentials.values()):
+        return None
+    if not credentials["aws_access_key_id"] or not credentials["aws_secret_access_key"]:
+        raise ValueError("Incomplete Universal API S3 credentials")
+    if credentials["aws_access_key_id"].startswith("ASIA") and not credentials["aws_session_token"]:
+        raise ValueError("Universal API temporary credentials require a session token")
+    return credentials
+
+
 def revisions(tts_compatibility):
     return {
         "ocr": os.getenv("UAI_OCR_REVISION", DEFAULT_OCR_REVISION),

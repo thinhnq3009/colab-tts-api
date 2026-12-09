@@ -12,6 +12,20 @@ The video API and worker are opt-in. The existing playback endpoint and voice en
 
 ## Video API
 
+The worker handles standalone OCR, STT and TTS in batch mode. Legacy `GET /api/tts` continues to provide synchronous playback when a live playback worker is available. Use the asynchronous `POST /v1/tts` when Colab is running batch mode.
+
+| Method and path | Request |
+| --- | --- |
+| `POST /v1/uploads` | Get a checksum-bound S3 PUT URL for an image, audio file or video. |
+| `POST /v1/ocr` | Submit uploaded PNG/JPEG or video. `roi` defaults to the full image. |
+| `POST /v1/stt` | Submit uploaded audio or video. Set `source_language` if known. |
+| `POST /v1/tts` | Submit `text` of up to 1,500 characters and an optional preset or existing cloned `voice`. The result is MP3. |
+| `GET /v1/jobs/{id}` | Get job status and a signed JSON or MP3 download. Append `/cancel` or `/retry` for the respective POST. |
+
+Use a tenant bearer token and send `Idempotency-Key` with job submissions. The `/v1/video/*` paths below remain available for video dubbing and hybrid processing.
+
+For an existing staging Redis, `deploy/prepare_staging_video_redis.py` generates private ACL and worker environment candidates without overwriting the configuration. Back up the ACL, validate the generated file with the staging Redis image, and restart the staging Redis service after installing it. To isolate S3 access from synchronous playback, set `UAI_AWS_ACCESS_KEY_ID`, `UAI_AWS_SECRET_ACCESS_KEY` and `UAI_AWS_SESSION_TOKEN` for the Universal dispatcher signer only. Renew temporary credentials before expiry. Legacy playback continues using its existing S3 credential chain.
+
 All endpoints require a bearer token recognized by the existing tenant auth. Job submission returns `202` while the worker is offline.
 
 | Method and path | Request and behavior |

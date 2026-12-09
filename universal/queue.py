@@ -17,6 +17,8 @@ def encode(value):
 
 def graph(spec):
     mode = spec["source_mode"]
+    if mode == "tts":
+        return {"tts": []}
     sources = ("ocr", "stt") if mode == "hybrid" else (mode,)
     stages = {"prepare": []}
     stages.update({kind: ["prepare"] for kind in sources})

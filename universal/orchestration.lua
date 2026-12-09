@@ -97,7 +97,7 @@ local function running(job)
 end
 local function voice_valid(job)
     local v = job.spec.voice
-    if not v or not v.registry_key then return true end
+    if type(v) ~= 'table' or not v.registry_key then return true end
     local f = redis.call('HMGET', v.registry_key, 'status', 'revision', 'profile_sha256', 'compatibility')
     return f[1] == 'ready' and f[2] == tostring(v.revision) and f[3] == v.sha256 and f[4] == v.compatibility
 end

@@ -144,9 +144,12 @@ def create_app(
                 else:
                     app.state.voice_storage = voice_storage
             if settings.universal_video_enabled:
+                from universal.config import dispatcher_credentials
                 from universal.queue import Queue as VideoQueue
 
-                video_s3 = await asyncio.to_thread(S3Signer, settings, metadata=True)
+                video_s3 = await asyncio.to_thread(
+                    S3Signer, settings, metadata=True, credentials=dispatcher_credentials(),
+                )
                 stack.push_async_callback(video_s3.close)
                 app.state.video_s3 = video_s3
                 app.state.video_queue = VideoQueue(redis)

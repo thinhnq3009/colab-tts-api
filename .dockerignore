@@ -10,4 +10,5 @@
 !universal/api.py
 !universal/config.py
 !universal/queue.py
+!universal/storage.py
 !universal/orchestration.lua

@@ -22,7 +22,8 @@ def command(args, *, timeout=120, capture=False):
 
 def ffmpeg(*args, timeout=120):
     command(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y",
-             "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,wav,mp3,s16le",
+             "-protocol_whitelist", "file,pipe", "-format_whitelist",
+             "mov,matroska,webm,wav,mp3,flac,ogg,s16le,png_pipe,jpeg_pipe",
              "-threads", "2", "-filter_threads", "2",
              *map(str, args)], timeout=timeout)
 
@@ -30,7 +31,7 @@ def ffmpeg(*args, timeout=120):
 def probe(path):
     data = json.loads(command(
         ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
-         "-format_whitelist", "mov,matroska,webm,wav,mp3", "-show_entries",
+         "-format_whitelist", "mov,matroska,webm,wav,mp3,flac,ogg", "-show_entries",
          "format=duration,format_name:stream=codec_type,width,height", "-of", "json", str(path)],
         timeout=30, capture=True,
     ))
@@ -38,13 +39,35 @@ def probe(path):
     if not 0 < duration <= MAX_SECONDS * 1000:
         raise ValueError("input_duration")
     formats = set(data["format"]["format_name"].split(","))
-    if not formats.intersection({"mov", "matroska", "webm", "wav", "mp3"}):
+    if not formats.intersection({"mov", "matroska", "webm", "wav", "mp3", "flac", "ogg"}):
         raise ValueError("unsupported_media")
     video = next((s for s in data["streams"] if s["codec_type"] == "video"), None)
     if video and not (0 < video["width"] <= 3840 and 0 < video["height"] <= 2160):
         raise ValueError("media_dimensions")
     return {"duration": duration, "video": video,
             "audio": any(s["codec_type"] == "audio" for s in data["streams"])}
+
+
+def probe_image(path, content_type):
+    data = json.loads(command(
+        ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "png_pipe,jpeg_pipe",
+         "-show_entries", "stream=codec_name,width,height", "-of", "json", str(path)], timeout=15, capture=True,
+    ))
+    image, = data["streams"]
+    codecs = {"image/png": "png", "image/jpeg": "mjpeg"}
+    if image["codec_name"] != codecs[content_type] or not (
+        1 <= image["width"] <= 8192 and 1 <= image["height"] <= 8192 and image["width"] * image["height"] <= 25000000
+    ):
+        raise ValueError("invalid_image")
+    return {"image": image}
+
+
+def extract_image(media, path, roi):
+    x, y, width, height = roi
+    filters = (f"crop=max(1\\,iw*{width}):max(1\\,ih*{height}):iw*{x}:ih*{y},"
+               "scale='min(2560,iw)':'min(2560,ih)':force_original_aspect_ratio=decrease")
+    ffmpeg("-i", media, "-frames:v", "1", "-vf", filters, path, timeout=30)
+    return path
 
 
 class MediaCache:

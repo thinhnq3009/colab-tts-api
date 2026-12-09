@@ -267,6 +267,65 @@ async def test_pipeline_with_local_redis_s3_and_ffmpeg(redis_url, s3, tmp_path, 
         await queue.release("test")
 
 
+@pytest.mark.parametrize(("kind", "content_type"), [
+    ("ocr", "image/png"), ("stt", "audio/wav"), ("tts", None),
+])
+async def test_standalone_api_jobs(kind, content_type, redis_url, s3, tmp_path, monkeypatch):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg required")
+    monkeypatch.setenv("UAI_SCRATCH", str(tmp_path))
+    if kind == "tts":
+        body = {"text": "Synthetic speech test.", "voice": "f"}
+    else:
+        file = tmp_path / ("fixture.png" if kind == "ocr" else "fixture.wav")
+        fixture = ["color=size=96x64:duration=1", "-frames:v", "1", "-threads", "1"] if kind == "ocr" else [
+            "sine=frequency=440:duration=1", "-ar", "16000", "-ac", "1",
+        ]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", *fixture, str(file)], check=True)
+        media = input_ref(s3, file.read_bytes(), content_type)
+        body = {"media": {key: media[key] for key in ("sha256", "size", "content_type")}}
+    settings = Settings(redis_url=redis_url, bucket="universal-test", region="us-east-1", api_key="local-only",
+                        voice_tenant=TENANT, universal_video_enabled=True)
+    app = create_app(settings)
+    headers = {"Authorization": "Bearer local-only", "Idempotency-Key": "standalone-" + kind}
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            payload = await client.post("/v1/" + kind, json=body, headers=headers)
+            assert payload.status_code == 202, payload.text
+            jid = payload.json()["id"]
+            duplicated = await client.post("/v1/" + kind, json=body, headers=headers)
+            assert duplicated.json() == {"id": jid}
+            queue = app.state.video_queue
+            job, _, _ = await queue.status(jid, TENANT)
+            if kind == "tts":
+                assert "text" not in job["spec"] and job["spec"]["voice"]["id"] == "truc-ly"
+                assert job["order"] == ["tts"]
+            else:
+                assert job["order"] == ["prepare", kind, "join"]
+            assert await queue.runtime("test", 45000)
+            storage = Storage(s3, settings.bucket)
+            worker = WorkerSettings(redis_url=redis_url, bucket=settings.bucket)
+            pipeline = Pipeline(queue, storage, MediaCache(tmp_path, storage, 0), Voices(queue.redis, None, worker),
+                                None, revisions(settings.voice_compatibility))
+            for stage in job["order"]:
+                while True:
+                    claim = await begin(queue, jid, stage)
+                    output = await pipeline.execute(claim, FakeModels(stage), 1)
+                    if output is YIELD:
+                        assert await queue.run("yield", *claim.identity)
+                    else:
+                        assert await queue.commit(claim, output)
+                        break
+            done = await client.get("/v1/jobs/" + jid, headers=headers)
+            assert done.json()["state"] == "SUCCEEDED" and done.json()["download"]
+            if kind == "tts":
+                assert output["key"].endswith("/speech.mp3")
+                storage.pull(output, tmp_path / "speech.mp3")
+            else:
+                assert storage.json(output, tmp_path)[0]["text"] == "hello"
+            await queue.release("test")
+
+
 async def test_scheduler_fairness_oom_and_eviction(tmp_path, monkeypatch):
     now = int(time.time()*1000)
     batches = BatchController({"ocr": 4, "stt": 2}, adaptive=False)

@@ -14,10 +14,13 @@ from shared.voices import CLONE_ID, LEGACY_PRESETS, VoiceRef
 
 from .config import MAX_BYTES, revisions
 from .queue import NAMESPACE, encode, graph
+from .storage import IntegrityError, Storage
 
 ID = r"^[0-9a-f]{32}$"
 SHA = r"^[0-9a-f]{64}$"
-INPUT_TYPES = Literal["video/mp4", "video/webm", "audio/wav", "audio/mpeg"]
+INPUT_TYPES = Literal["video/mp4", "video/webm", "audio/wav", "audio/mpeg", "audio/flac",
+                      "audio/mp4", "audio/ogg", "image/png", "image/jpeg"]
+RequestId = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
 
 
 class Upload(BaseModel):
@@ -25,6 +28,12 @@ class Upload(BaseModel):
     sha256: str = Field(pattern=SHA)
     size: int = Field(gt=0, le=MAX_BYTES)
     content_type: INPUT_TYPES
+
+    @model_validator(mode="after")
+    def bound_image(self):
+        if self.content_type.startswith("image/") and self.size > 16 * 1024 * 1024:
+            raise ValueError("Images must be at most 16 MiB")
+        return self
 
 
 class Job(BaseModel):
@@ -45,9 +54,29 @@ class Job(BaseModel):
             raise ValueError("Invalid normalized ROI")
         if self.output == "video" and (self.target_language != "vi" or not self.media.content_type.startswith("video/")):
             raise ValueError("Video dubbing requires video input and Vietnamese output")
-        if self.source_mode != "stt" and not self.media.content_type.startswith("video/"):
-            raise ValueError("OCR requires video input")
+        media_kind = self.media.content_type.split("/", 1)[0]
+        allowed = {"ocr": {"video", "image"}, "stt": {"video", "audio"}, "hybrid": {"video"}}
+        if media_kind not in allowed[self.source_mode]:
+            raise ValueError("Media type is incompatible with source mode")
         return self
+
+
+class Recognition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    media: Upload
+    source_language: str = Field(default="auto", pattern=r"^[A-Za-z-]{2,24}$")
+    priority: int = Field(default=0, ge=0, le=3)
+
+
+class OCR(Recognition):
+    roi: tuple[float, float, float, float] = (0, 0, 1, 1)
+
+
+class Speech(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    text: str = Field(min_length=1, max_length=1500)
+    voice: str | None = Field(default=None, max_length=64)
+    priority: int = Field(default=0, ge=0, le=3)
 
 
 def media_key(tenant, digest):
@@ -59,7 +88,7 @@ def checksum(digest):
 
 
 def router(settings, auth):
-    api = APIRouter(prefix="/v1/video", tags=["universal-video"])
+    api = APIRouter(prefix="/v1", tags=["universal-ai"])
     bearer = HTTPBearer(auto_error=False)
 
     async def tenant_id(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
@@ -74,6 +103,7 @@ def router(settings, auth):
     api.dependencies.append(Depends(no_store))
     Tenant = Annotated[str, Depends(tenant_id)]
 
+    @api.post("/video/uploads")
     @api.post("/uploads")
     async def upload(body: Upload, request: Request, tenant: Tenant):
         state = request.app.state
@@ -100,12 +130,47 @@ def router(settings, auth):
             raise HTTPException(503, "storage_unavailable") from None
         return {"method": "PUT", "url": url, "headers": headers, "expires_in": 300}
 
-    @api.post("/jobs", status_code=202)
-    async def submit(body: Job, request: Request, tenant: Tenant,
-                     idem: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]):
+    @api.post("/ocr", status_code=202)
+    async def submit_ocr(body: OCR, request: Request, tenant: Tenant, idem: RequestId):
+        try:
+            job = Job(**body.model_dump(), source_mode="ocr")
+        except ValueError:
+            raise HTTPException(422, "invalid_ocr_input") from None
+        return await submit(job, request, tenant, idem)
+
+    @api.post("/stt", status_code=202)
+    async def submit_stt(body: Recognition, request: Request, tenant: Tenant, idem: RequestId):
+        try:
+            job = Job(**body.model_dump(), source_mode="stt")
+        except ValueError:
+            raise HTTPException(422, "invalid_stt_input") from None
+        return await submit(job, request, tenant, idem)
+
+    @api.post("/tts", status_code=202)
+    async def submit_tts(body: Speech, request: Request, tenant: Tenant, idem: RequestId):
         state = request.app.state
-        spec = body.model_dump(mode="json")
-        digest = hashlib.sha256(encode(spec).encode()).hexdigest()
+        payload = body.text.encode()
+        sha = hashlib.sha256(payload).hexdigest()
+        spec = {"source_mode": "tts", "output": "audio", "priority": body.priority, "voice": body.voice}
+        digest = hashlib.sha256(encode([spec, sha]).encode()).hexdigest()
+        if previous := await replay(state, tenant, idem, digest):
+            return previous
+        spec["revisions"] = revisions(settings.voice_compatibility)
+        try:
+            if not await state.video_queue.run("upload_budget", tenant):
+                raise HTTPException(429, "upload_rate_limit")
+            spec["voice"] = await snapshot_voice(state, tenant, body.voice)
+        except RedisError:
+            raise HTTPException(503, "queue_unavailable") from None
+        spec["tts_options"] = tts_options()
+        storage = Storage(state.video_s3.client, settings.bucket)
+        try:
+            spec["text_ref"] = await state.video_s3._run(storage.put_input, media_key(tenant, sha), payload, sha)
+        except (ClientError, BotoCoreError, IntegrityError):
+            raise HTTPException(503, "storage_unavailable") from None
+        return await submit_job(state, tenant, idem, spec, digest)
+
+    async def replay(state, tenant, idem, digest):
         try:
             previous = await state.video_queue.replay(tenant, idem, digest)
         except RedisError:
@@ -114,6 +179,18 @@ def router(settings, auth):
             if previous[0] == "existing":
                 return {"id": previous[1]}
             raise HTTPException(409, "conflict")
+        return None
+
+    def tts_options():
+        return {"pitch": settings.pitch, "encoder_revision": settings.encoder_revision}
+
+    @api.post("/video/jobs", status_code=202)
+    async def submit(body: Job, request: Request, tenant: Tenant, idem: RequestId):
+        state = request.app.state
+        spec = body.model_dump(mode="json")
+        digest = hashlib.sha256(encode(spec).encode()).hexdigest()
+        if previous := await replay(state, tenant, idem, digest):
+            return previous
         key = media_key(tenant, body.media.sha256)
         try:
             info = await state.video_s3._run(
@@ -135,7 +212,13 @@ def router(settings, auth):
         try:
             spec["voice"] = await snapshot_voice(state, tenant, body.voice) if body.output == "video" else None
             if body.output == "video":
-                spec["tts_options"] = {"pitch": settings.pitch, "encoder_revision": settings.encoder_revision}
+                spec["tts_options"] = tts_options()
+        except RedisError:
+            raise HTTPException(503, "queue_unavailable") from None
+        return await submit_job(state, tenant, idem, spec, digest)
+
+    async def submit_job(state, tenant, idem, spec, digest):
+        try:
             await state.video_queue.reconcile()
             result = await state.video_queue.submit(tenant, idem, spec, digest=digest)
         except RedisError:
@@ -156,6 +239,7 @@ def router(settings, auth):
 
     JobId = Annotated[str, Path(pattern=ID)]
 
+    @api.get("/video/jobs/{job_id}")
     @api.get("/jobs/{job_id}")
     async def status(job_id: JobId, request: Request, tenant: Tenant):
         state = request.app.state
@@ -198,6 +282,8 @@ def router(settings, auth):
 
     @api.post("/jobs/{job_id}/cancel", status_code=202)
     @api.post("/jobs/{job_id}/retry", status_code=202)
+    @api.post("/video/jobs/{job_id}/cancel", status_code=202)
+    @api.post("/video/jobs/{job_id}/retry", status_code=202)
     async def transition(job_id: JobId, request: Request, tenant: Tenant):
         state = request.app.state
         await read(state, job_id, tenant)
