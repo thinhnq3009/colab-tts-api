@@ -143,6 +143,13 @@ def create_app(
                     app.state.voice_storage = VoiceStorage(metadata_s3)
                 else:
                     app.state.voice_storage = voice_storage
+            if settings.universal_video_enabled:
+                from universal.queue import Queue as VideoQueue
+
+                video_s3 = await asyncio.to_thread(S3Signer, settings, metadata=True)
+                stack.push_async_callback(video_s3.close)
+                app.state.video_s3 = video_s3
+                app.state.video_queue = VideoQueue(redis)
             yield
 
     app = FastAPI(
@@ -151,11 +158,18 @@ def create_app(
         description="Synchronous HTTP playback backed by Redis and direct S3 media download.",
         lifespan=lifespan,
     )
+    if settings.universal_video_enabled:
+        from universal.api import router as video_routes
+
+        app.include_router(video_routes(settings, voice_auth))
     if settings.cors_origins:
         methods = ["GET", "HEAD"]
         cors_headers = ["Authorization", "Range"]
         if settings.voice_clone_enabled:
             methods.extend(("POST", "DELETE"))
+            cors_headers.extend(("Content-Type", "Idempotency-Key"))
+        elif settings.universal_video_enabled:
+            methods.append("POST")
             cors_headers.extend(("Content-Type", "Idempotency-Key"))
         app.add_middleware(
             CORSMiddleware,

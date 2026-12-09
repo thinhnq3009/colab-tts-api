@@ -23,24 +23,37 @@ DISPATCHER_COMMANDS = (
     "xgroup|create subscribe unsubscribe zcount xadd zrange scard sadd incr"
 )
 WORKER_COMMANDS = "xgroup|create xreadgroup xautoclaim xclaim hincrby"
+VIDEO_COMMANDS = (
+    "hget hmget hset get set del time zadd zrem zcard zrange zrangebyscore "
+    "sadd srem scard xgroup|create xadd xack xdel expire persist"
+)
 
 
-def redis_acl(namespace, dispatcher_password, worker_password, health_password):
-    def rule(name, password, commands, scoped=True):
+def redis_acl(namespace, dispatcher_password, worker_password, health_password, video_worker_password=None):
+    def rule(name, password, commands, scoped=True, extra=""):
         digest = hashlib.sha256(password.encode()).hexdigest()
         namespace_permissions = (
             f" ~{namespace}:* &{namespace}:done &{namespace}:voice-playback:*:done &{namespace}:voice-clone:done"
             if scoped else ""
         )
         permissions = " ".join(f"+{command}" for command in commands.split())
-        return f"user {name} on #{digest} resetkeys resetchannels -@all{namespace_permissions} {permissions}"
+        return f"user {name} on #{digest} resetkeys resetchannels -@all{namespace_permissions}{extra} {permissions}"
 
     common = f"{CONNECTION_COMMANDS} {SCRIPT_COMMANDS}"
+    dispatch_video = VIDEO_COMMANDS if video_worker_password else ""
+    # The video process reads the legacy registry but writes only to its own namespace.
+    video = () if not video_worker_password else (rule(
+        "video-worker", video_worker_password,
+        f"{CONNECTION_COMMANDS} evalsha script|load hgetall xclaim {VIDEO_COMMANDS}", scoped=False,
+        extra=f" ~uai:v1:* %R~{namespace}:voices:*",
+    ),)
     return "\n".join((
         "user default off resetpass resetkeys resetchannels -@all",
-        rule("dispatcher", dispatcher_password, f"{common} {DISPATCHER_COMMANDS}"),
+        rule("dispatcher", dispatcher_password, f"{common} {DISPATCHER_COMMANDS} {dispatch_video}",
+             extra=" ~uai:v1:*" if video_worker_password else ""),
         rule("worker", worker_password, f"{common} {WORKER_COMMANDS}"),
         rule("health", health_password, "ping", scoped=False),
+        *video,
         "",
     ))
 
@@ -57,6 +70,7 @@ def init_runtime(options):
     worker_password = secrets.token_hex(32)
     health_password = secrets.token_hex(32)
     api_key = secrets.token_hex(32)
+    video_worker_password = secrets.token_hex(32) if getattr(options, "enable_universal_video", False) else None
     hostname = options.redis_hostname
     runtime_dir = options.directory.resolve()
     runtime_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -75,6 +89,7 @@ def init_runtime(options):
         write_file(redis_dir / "health.password", health_password, 0o400)
         write_file(redis_dir / "users.acl", redis_acl(
             options.namespace, dispatcher_password, worker_password, health_password,
+            video_worker_password,
         ), 0o400, redis_owned=True)
         shutil.copyfile(options.tls_ca, staging / "redis-ca.pem")
         (staging / "redis-ca.pem").chmod(0o644)
@@ -100,6 +115,7 @@ def init_runtime(options):
             "?ssl_check_hostname=true&ssl_ca_certs=/run/redis-ca.pem\n"
             f"{shared}"
             "S3_ADDRESSING_STYLE=virtual\n"
+            + ("UAI_VIDEO_ENABLED=1\n" if video_worker_password else "")
         ))
         write_file(staging / "worker.env", (
             f"REDIS_URL=rediss://worker:{worker_password}@{options.redis_worker_host}:{options.redis_port}/0"
@@ -107,6 +123,13 @@ def init_runtime(options):
             f"{shared}"
             f"S3_AUDIO_PREFIX={options.audio_prefix}\n"
         ))
+        if video_worker_password:
+            write_file(staging / "video-worker.env", (
+                f"REDIS_URL=rediss://video-worker:{video_worker_password}@{options.redis_worker_host}:{options.redis_port}/0"
+                "?ssl_check_hostname=true\n"
+                f"{shared}"
+                "UAI_WORKER_ENABLED=1\n"
+            ))
         staging.rename(runtime_dir)
 
 
@@ -127,6 +150,7 @@ def main():
     ap.add_argument("--redis-bind", type=ipaddress.IPv4Address, default="127.0.0.1")
     ap.add_argument("--redis-port", type=int, default=6380)
     ap.add_argument("--dispatcher-port", type=int, default=18080)
+    ap.add_argument("--enable-universal-video", action="store_true", help="Opt in when initializing a new staging project")
     args = ap.parse_args()
     args.redis_worker_host = args.redis_worker_host or args.redis_hostname
 

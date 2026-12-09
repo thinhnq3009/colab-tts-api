@@ -25,6 +25,8 @@ sequenceDiagram
 
 ## Chạy dispatcher
 
+Luồng OCR, STT và lồng tiếng video trên Colab T4 có hướng dẫn staging riêng. [Universal AI Worker](universal/README.md)
+
 Cần Python 3.11+, Redis 6.2+ kiểu single primary hỗ trợ Streams/Lua/Pub/Sub, và một bucket S3 private có sẵn. Chọn một `REDIS_NAMESPACE` riêng cho mỗi tenant và phiên bản cấu hình worker. Tất cả replica cùng namespace phải thống nhất profile giọng, model, codec, encoder, bucket và region. Khi đổi preset hoặc tham số model ảnh hưởng đến âm thanh, tăng `VOICE_PROFILE_VERSION` và chuyển deployment sang namespace mới.
 
 Từ thư mục gốc, sao chép `dispatcher/.env.example` thành `dispatcher/.env` rồi điền thông số. Thiết lập `S3_REGION` đúng với region của bucket và `REDIS_URL` trỏ tới địa chỉ truy cập được từ container. Khi dùng Docker, build context là thư mục gốc.

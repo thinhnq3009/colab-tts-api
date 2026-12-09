@@ -88,6 +88,7 @@ class Settings:
     voice_clone_per_tenant_cap: int = 16
     voice_resource_per_tenant_cap: int = 128
     voice_create_per_minute: int = 16
+    universal_video_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[-_A-Za-z0-9:.]{1,128}", self.namespace):
@@ -191,4 +192,5 @@ class Settings:
             voice_clone_per_tenant_cap=_integer("TTS_VOICE_CLONE_PER_TENANT_CAP", defaults.voice_clone_per_tenant_cap),
             voice_resource_per_tenant_cap=_integer("TTS_VOICE_RESOURCE_PER_TENANT_CAP", defaults.voice_resource_per_tenant_cap),
             voice_create_per_minute=_integer("TTS_VOICE_CREATE_PER_MINUTE", defaults.voice_create_per_minute),
+            universal_video_enabled=_flag("UAI_VIDEO_ENABLED"),
         )

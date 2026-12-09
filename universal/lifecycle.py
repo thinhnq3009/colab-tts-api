@@ -1,0 +1,117 @@
+import asyncio
+import json
+import logging
+import os
+import signal
+import sys
+import tempfile
+import time
+from enum import StrEnum
+
+from .queue import encode
+
+LOG = logging.getLogger(__name__)
+
+
+class ModelError(RuntimeError):
+    pass
+
+
+class State(StrEnum):
+    CACHED = "CACHED"
+    LOADING = "LOADING"
+    READY = "READY"
+    RUNNING = "RUNNING"
+    IDLE = "IDLE"
+    EVICTED = "EVICTED"
+
+
+class Model:
+    def __init__(self, kind, revision, *, load_timeout=900, inference_timeout=180):
+        self.kind, self.revision = kind, revision
+        self.load_timeout, self.inference_timeout = load_timeout, inference_timeout
+        self.process = None
+        self.temp = None
+        self.state = State.CACHED
+        self.evictions = 0
+        self.loading_seconds = 0.0
+
+    async def receive(self):
+        line = await self.process.stdout.readline()
+        if not line:
+            raise ModelError("engine_disconnected")
+        result = json.loads(line)
+        if "error" in result:
+            raise ModelError(result["error"])
+        return result
+
+    async def load(self):
+        if self.process is not None and self.process.returncode is None:
+            return
+        if self.process is not None:
+            await self.close()
+        started = time.monotonic()
+        self.state = State.LOADING
+        self.temp = tempfile.TemporaryDirectory(prefix=f"uai-{self.kind}-")
+        python = os.getenv(f"UAI_{self.kind.upper()}_PYTHON", sys.executable)
+        env = os.environ.copy()
+        # Model processes do not use storage, Redis or translation.
+        for key in list(env):
+            if key.startswith(("AWS_", "REDIS_", "S3_", "UAI_TRANSLATION_")):
+                del env[key]
+            elif self.kind != "tts" and key.startswith("TTS_"):
+                del env[key]
+        if self.kind == "tts":
+            env["REDIS_URL"], env["S3_BUCKET"] = "redis://localhost", "unused"
+        try:
+            async with asyncio.timeout(self.load_timeout):
+                self.process = await asyncio.create_subprocess_exec(
+                    python, "-m", "universal.engine_child", self.kind, self.revision, self.temp.name,
+                    env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024, start_new_session=os.name == "posix",
+                )
+                if not (await self.receive()).get("ready"):
+                    raise ModelError("model_not_ready")
+            self.state = State.READY
+            elapsed = time.monotonic() - started
+            self.loading_seconds += elapsed
+            LOG.info("model_ready engine=%s seconds=%.3f", self.kind, elapsed)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def run(self, request):
+        await self.load()
+        self.state = State.RUNNING
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(self.inference_timeout):
+                self.process.stdin.write((encode(request) + "\n").encode())
+                await self.process.stdin.drain()
+                result = (await self.receive())["result"]
+            self.state = State.IDLE
+            LOG.info("model_inference engine=%s batch=%d seconds=%.3f", self.kind,
+                     len(request.get("paths", request.get("cues", []))), time.monotonic() - started)
+            return result
+        except BaseException:
+            await self.close()
+            raise
+
+    async def close(self):
+        if self.process is not None:
+            if self.process.returncode is None:
+                try:
+                    if os.name == "posix":
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    else:
+                        self.process.kill()
+                except ProcessLookupError:
+                    pass
+            await self.process.communicate()
+            self.process = None
+            self.evictions += 1
+            LOG.info("model_evicted engine=%s count=%d", self.kind, self.evictions)
+        if self.temp is not None:
+            self.temp.cleanup()
+            self.temp = None
+        self.state = State.EVICTED

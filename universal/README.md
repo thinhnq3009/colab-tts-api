@@ -1,0 +1,46 @@
+# Universal AI Worker
+
+The video API and worker are opt-in. The existing playback endpoint and voice enrollment continue through their existing dispatcher and worker routes. The new notebook is [Universal_AI_Worker.ipynb](../notebooks/Universal_AI_Worker.ipynb).
+
+## Staging setup
+
+1. Use a new staging configuration with Redis 8 and private S3. For a new Linux Compose project, `deploy/init_runtime.py --enable-universal-video` generates an opt-in dispatcher config and a separate `video-worker.env`. The video account has write access to `uai:v1:*` and read access to the legacy voice registry. Existing playback and enrollment accounts keep their original ACLs. The video namespace is fixed, so a Redis instance should serve one Universal environment.
+2. Use separate staging credentials. The dispatcher needs signed upload/get and metadata access under `uai/v1/`. The batch worker needs to read verified inputs, write and verify its attempt objects, and read profile NPZ and manifest objects for cloned voices. Versioned downloads need `s3:GetObjectVersion`. For the notebook connectivity check, grant access to a known staging object and set `UAI_S3_PROBE_KEY` to its key, or permit the bucket check. Configure storage lifecycle for staging results and orphan attempts with retention longer than the Redis job window plus active deadlines.
+3. Set `UAI_VIDEO_ENABLED=1` on the staging dispatcher. For translation and dubbing set the same `UAI_TRANSLATION_MODEL` on the dispatcher and worker. On the worker set `UAI_TRANSLATION_URL` to the HTTPS OpenAI-compatible chat completions endpoint and supply its staging key. That endpoint receives source cue text when a job requests translation. Use the loopback dispatcher port for initial API tests. Current Nginx allowlists require an explicit staging route for `/v1/video/` if a proxy is in use.
+4. Use the new notebook with the full source commit SHA. Enable `UAI_WORKER_ENABLED` and the engine flags for the desired pipeline, then run the diagnostic and smoke cells. Use T4 with a Linux Colab Python supported by the pinned wheels. OCR uses PaddlePaddle GPU 3.2.2 cu126, PaddleOCR 3.4.1 and PaddleX 3.4.3. Qwen3-ASR 0.0.6 uses the Transformers 4.57.6 backend, SDPA and FP16. The Qwen and VieNeu environments use the existing PyTorch 2.8.0 cu128 bootstrap. Weights use the immutable pins in [config.py](config.py) and [worker/config.py](../worker/config.py). Match each dispatcher pin to the worker.
+5. Run batch with phase scheduling first. For live playback, drain batch, use the legacy worker's Redis identity and choose `live`. Live delegates to the legacy worker and its readiness checks. Colab batch mode uses its separate video identity and reads clone profiles on demand.
+
+## Video API
+
+All endpoints require a bearer token recognized by the existing tenant auth. Job submission returns `202` while the worker is offline.
+
+| Method and path | Request and behavior |
+| --- | --- |
+| `POST /v1/video/uploads` | Supply SHA-256 hex, byte size and content type. Send a direct S3 PUT with the returned headers. An identical object can be reused when its checksum already matches. |
+| `POST /v1/video/jobs` | Supply `Idempotency-Key`, `media` with the upload fields, and `source_mode` as `ocr`, `stt` or `hybrid`. Choose `output` as `transcript`, `translation` or `video`. Optional fields include `source_language`, `target_language`, `roi`, `priority` and a preset or existing clone ID as `voice`. Video output uses Vietnamese. |
+| `GET /v1/video/jobs/{id}` | Returns stage status, attempts, checkpoint count and the reason a READY stage is waiting. A successful job returns signed artifact links. |
+| `POST /v1/video/jobs/{id}/cancel` | Fences active attempts and cancels unfinished stages. |
+| `POST /v1/video/jobs/{id}/retry` | Reopens a failed job with its immutable inputs, dependencies and verified checkpoints. |
+
+Limits are 512 MiB per input, 30 minutes of decoded media, 1,800 cues, eight active jobs per tenant and 32 active jobs in the namespace. Automatic retry is bounded by the attempt limit and job deadline. Redis retains terminal metadata for seven days.
+
+## Recovery and current processing choices
+
+- GPU work is admitted before claim. Redis ready indexes drive scheduling and consumer-group stream entries record pending claims. Lease reconciliation reschedules expired stages and keeps committed checkpoints. OCR, STT and TTS yield after bounded slices. Translation saves each response block. FFmpeg rerenders from committed audio after interruption.
+- The supervisor advertises model readiness after warm-up and logs counts and durations. Paddle and Qwen are isolated from VieNeu. Phase and adaptive overlap CPU/I/O lanes with GPU processing. Adaptive grows bounded batches, reduces them after OOM and drops GPU overlap when observed throughput falls. The qualified pair remains subject to live memory limits.
+- OCR uses a normalized ROI, 5 FPS and timestamps derived from FFmpeg slices. Qwen STT uses fixed eight-second windows with window-level timing. Hybrid keeps source provenance and marks conflicts. The current pipeline groups work within a job. Qwen batches inference. VieNeu groups compatible cues and calls the pinned single-cue synthesis API. Render replaces the source soundtrack, caps speed-up at 1.25× and records clipped overruns. Detailed alignment, VAD and background stem mixing are outside this implementation.
+- Voice profile changes fence TTS checkpoints and render commits. Status rechecks the revision before issuing fresh result URLs. Issued S3 URLs remain usable through their configured expiration and storage access policy.
+
+## Benchmark and qualification
+
+Use the notebook benchmark cell or run `python -m universal.benchmark run --fixture fixtures.json --out results` while normal batch and live workers are drained. The harness uses a dedicated loopback Redis per trial and the configured staging S3. Supply at least 12 permitted clips spanning OCR, STT and hybrid, with both fixture lengths and voices represented.
+
+The fixture file is a JSON array. Each item has `name`, `tenant` and `spec`. Spec includes the submitted job fields, `output: "video"`, a media reference with `key`, `size`, `sha256`, `content_type`, `etag` and optional `version`, and a voice object such as `{"id":"truc-ly"}`. Clone fixtures include the pinned stored voice object and a `voice_record` containing the legacy registry hash for the matching staging profile. Keep that file and the output refs private. The harness supplies the selected revisions for all jobs.
+
+The harness executes at least three cold and three warm passes per mode and writes JSON, CSV and a Markdown comparison table. Cold starts with an empty SSD cache and uses persistent Drive weights. Warm repeats in the same process. For every candidate pair, compare raw logs and sampled resource peaks. Verify audio/video decoding, OCR and STT CER, cue timing and audio overrun on the same fixture. Record these observations in a JSON review with `report_sha256`, `quality_pass` and a `metrics` object containing `ocr_cer`, `stt_cer`, `cue_timing_error_ms`, `tts_overrun_rate` and `video_decode`.
+
+Run `python -m universal.benchmark qualify --report results/report.json --review quality.json --out evidence.json`. The gate requires complete fixture runs, zero OOM in concurrent/adaptive runs and at least 10% median video minutes/hour improvement over phase for both cold and warm results. Use the generated file as `UAI_CONCURRENCY_EVIDENCE` on the matching T4 configuration. Restrict write access to the evidence file to the staging operator. Experimental overlap runs only in the harness's disposable Redis workflow.
+
+## Rollback
+
+Stop admission by disabling `UAI_VIDEO_ENABLED` and restart the staging dispatcher. Signal the batch worker to drain. Completed checkpoint references remain in Redis and S3 for a later restart. Resume live playback using the earlier notebook or `live` mode with the legacy account. No data migration is required.
