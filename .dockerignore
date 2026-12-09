@@ -4,4 +4,10 @@
 !dispatcher/requirements.txt
 !shared/
 !shared/*.py
-!shared/queue.lua
+!shared/*.lua
+!universal/
+!universal/__init__.py
+!universal/api.py
+!universal/config.py
+!universal/queue.py
+!universal/orchestration.lua

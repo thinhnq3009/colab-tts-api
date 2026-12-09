@@ -40,6 +40,8 @@ The readiness response gives Redis health plus `workers_available`. A ready disp
 
 For standalone staging HTTPS, `gateway.compose.yml` uses `nginx-staging.conf` in a separate Compose project and joins the staging network by name. Set `TTS_GATEWAY_NETWORK`, `TTS_GATEWAY_PORT`, and `TTS_GATEWAY_CERT_DIR` in a separate Compose environment file. The certificate directory contains `server.fullchain.pem` and `server.key` readable by container UID 101. The HTTPS port forwards `/health/live`, `/health/ready`, `/api/tts`, `/api/tts/voices`, `/docs`, and `/openapi.json`. Use **Authorize** in Swagger UI to supply the dispatcher bearer token for playback. Clients must trust the staging HTTPS CA, which can differ from the Redis CA.
 
+The standalone staging gateway also forwards the Universal Worker video API routes. Enable them on the dispatcher with `UAI_VIDEO_ENABLED=1` after configuring the staging Redis and S3 permissions in [the Universal Worker guide](../universal/README.md). The gateway limits video API JSON bodies to 16 KiB. Media uploads go directly to S3 using signed requests.
+
 ```bash
 sudo docker compose --env-file /etc/tts/staging-https/gateway.env \
   -f deploy/gateway.compose.yml up -d --wait
