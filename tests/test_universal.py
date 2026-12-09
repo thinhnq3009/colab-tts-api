@@ -19,8 +19,8 @@ from dispatcher.app import create_app
 from dispatcher.config import Settings
 from universal.config import gate_pair, model_peaks, revisions
 from universal.lifecycle import Model, ModelError, State
-from universal.media import MediaCache, probe
-from universal.pipeline import Pipeline, YIELD
+from universal.media import MediaCache, probe, video_ocr_geometry
+from universal.pipeline import Pipeline, YIELD, text_box
 from universal.queue import Candidate, Queue
 from universal.scheduler import BatchController, Scheduler
 from universal.storage import IntegrityError, Storage
@@ -259,12 +259,24 @@ async def test_pipeline_with_local_redis_s3_and_ffmpeg(redis_url, s3, tmp_path, 
         assert job["state"] == "SUCCEEDED"
         transcript = storage.json(stages["join"]["output"], tmp_path)
         assert transcript[0]["provenance"] == ["ocr", "stt"]
+        coords = storage.json(stages["ocr"]["output"]["text_regions"], tmp_path)
+        assert (coords["frame_width"], coords["frame_height"]) == (96, 64)
+        assert coords["frames"][0]["regions"][0]["box"] == {"x": 0, "y": 32, "width": 2, "height": 2}
         mp4 = storage.pull(stages["render"]["output"], tmp_path / "result.mp4")
         assert probe(mp4)["duration"] == 1000
         broken = {**stages["render"]["output"], "sha256": "a"*64}
         with pytest.raises(IntegrityError, match="artifact_checksum"):
             storage.pull(broken, tmp_path / "corrupt.mp4")
         await queue.release("test")
+
+
+async def test_video_text_box_maps_rotation_crop_and_scale():
+    video = {"width": 1080, "height": 1920, "side_data_list": [{"rotation": 90}]}
+    geometry = video_ocr_geometry(video, (.125, .5, .75, .5))
+    line = {"text": "sample", "confidence": .98, "polygon": [[0, 0], [640, 0], [640, 240], [0, 240]]}
+    mapped = text_box(line, geometry)
+    assert (geometry["width"], geometry["height"]) == (1920, 1080)
+    assert mapped["box"] == {"x": 240, "y": 540, "width": 720, "height": 270}
 
 
 @pytest.mark.parametrize(("kind", "content_type"), [

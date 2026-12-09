@@ -24,6 +24,8 @@ The worker handles standalone OCR, STT and TTS in batch mode. Legacy `GET /api/t
 
 Use a tenant bearer token and send `Idempotency-Key` with job submissions. The `/v1/video/*` paths below remain available for video dubbing and hybrid processing.
 
+Video OCR and hybrid jobs also return `text_regions` from `GET /v1/jobs/{id}`. Download this signed JSON to get the display-frame dimensions, millisecond intervals, polygons and pixel rectangles for creating masks. The origin is the top-left of the displayed video with rotation applied. Boxes are recorded at 5 FPS and mapped back from the cropped OCR image. Jobs processed before coordinate export was added need a new submission to generate the file.
+
 For an existing staging Redis, `deploy/prepare_staging_video_redis.py` generates private ACL and worker environment candidates without overwriting the configuration. Back up the ACL, validate the generated file with the staging Redis image, and restart the staging Redis service after installing it. To isolate S3 access from synchronous playback, set `UAI_AWS_ACCESS_KEY_ID`, `UAI_AWS_SECRET_ACCESS_KEY` and `UAI_AWS_SESSION_TOKEN` for the Universal dispatcher signer only. Renew temporary credentials before expiry. Legacy playback continues using its existing S3 credential chain.
 
 All endpoints require a bearer token recognized by the existing tenant auth. Job submission returns `202` while the worker is offline.

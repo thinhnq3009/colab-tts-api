@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .config import PIPELINE
-from .media import blocking, extract_audio, extract_frames, extract_image, probe, probe_image, render
+from .media import blocking, extract_audio, extract_frames, extract_image, probe, probe_image, render, video_ocr_geometry
 
 LOG = logging.getLogger(__name__)
 YIELD = object()
@@ -22,6 +22,23 @@ def cue(text, start, end, source, language, **extra):
 def ocr_cue(lines, start, end, spec):
     return cue(" ".join(line["text"] for line in lines), start, end, "ocr", spec["source_language"],
                confidence=sum(line["confidence"] for line in lines)/len(lines), lines=lines, roi=spec["roi"])
+
+
+def text_box(line, geometry):
+    g = geometry
+    scale_x = g["crop_width"] / g["scaled_width"]
+    scale_y = g["crop_height"] / g["scaled_height"]
+    polygon = [[max(0, min(g["width"], round(g["left"] + x * scale_x))),
+                max(0, min(g["height"], round(g["top"] + y * scale_y)))] for x, y in line["polygon"]]
+    if not polygon:
+        return None
+    xs, ys = zip(*polygon)
+    x, y = min(xs), min(ys)
+    width, height = max(xs) - x, max(ys) - y
+    if not width or not height:
+        return None
+    return {"polygon": polygon, "box": {"x": x, "y": y, "width": width, "height": height},
+            "text": line["text"], "confidence": line["confidence"]}
 
 
 def merge_sources(ocr, stt):
@@ -122,6 +139,7 @@ class Pipeline:
     async def source(self, claim, path, model, batch, *, ocr):
         info = await self.read(claim.inputs["prepare"], path)
         spec, duration = claim.job["spec"], info["duration"]
+        geometry = video_ocr_geometry(info["video"], spec["roi"]) if ocr else None
         size = 2000 if ocr else 8000
         keys = [str(start) for start in range(0, duration, size)]
         checkpoints = claim.stage.get("checkpoints", {})
@@ -135,7 +153,7 @@ class Pipeline:
                     start = int(key)
                     seconds = min(size, duration-start)
                     if ocr:
-                        groups[key] = await blocking(extract_frames, media, path, start, seconds, spec["roi"])
+                        groups[key] = await blocking(extract_frames, media, path, start, seconds, geometry)
                     else:
                         groups[key] = [await blocking(extract_audio, media, path / (key + ".wav"), start, seconds)]
             files = [str(file) for group in groups.values() for file in group]
@@ -149,6 +167,9 @@ class Pipeline:
                 start = int(key)
                 rows, results = results[:len(group)], results[len(group):]
                 if ocr:
+                    for lines in rows:
+                        for line in lines:
+                            line["source_box"] = text_box(line, geometry)
                     segments = [
                         ocr_cue(lines, start+i*200, min(duration, start+(i+1)*200), spec)
                         for i, lines in enumerate(rows) if lines and start+i*200 < duration
@@ -163,7 +184,16 @@ class Pipeline:
             segments.extend(await self.read(checkpoints[key], path))
         covered = sum(row["end_ms"]-row["start_ms"] for row in segments if row["text"])
         LOG.info("source_coverage engine=%s covered_ms=%d duration_ms=%d", claim.stage["kind"], covered, duration)
-        return await self.output(claim, path, "segments", segments)
+        output = await self.output(claim, path, "segments", segments)
+        if ocr and all("source_box" in line for row in segments for line in row["lines"]):
+            frames = [{"start_ms": row["start_ms"], "end_ms": row["end_ms"],
+                       "regions": [line["source_box"] for line in row["lines"] if line["source_box"]]}
+                      for row in segments]
+            output["text_regions"] = await self.output(claim, path, "text-regions", {
+                "schema_version": 1, "coordinate_space": "display_pixels_top_left", "sampling_fps": 5,
+                "frame_width": geometry["width"], "frame_height": geometry["height"], "frames": frames,
+            })
+        return output
 
     async def join(self, claim, path, model, batch):
         sources = {kind: await self.read(ref, path) for kind, ref in claim.inputs.items()}

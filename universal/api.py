@@ -263,9 +263,12 @@ def router(settings, auth):
         if job["state"] == "SUCCEEDED" and voice_valid:
             last = stages[job["order"][-1]]
             output = last["output"]
+            ocr_output = stages.get("ocr", {}).get("output", {})
             try:
                 download = await sign_download(state.video_s3, output)
                 subtitles = await sign_download(state.video_s3, output["subtitles"]) if "subtitles" in output else None
+                text_regions = (await sign_download(state.video_s3, ocr_output["text_regions"])
+                                if "text_regions" in ocr_output else None)
                 current = await state.video_queue.run("download_guard", job_id, tenant)
             except (RedisError, ClientError, BotoCoreError):
                 raise HTTPException(503, "download_unavailable") from None
@@ -274,6 +277,8 @@ def router(settings, auth):
                 result["expires_in"] = settings.signed_url_seconds
                 if subtitles:
                     result["subtitles"] = subtitles
+                if text_regions:
+                    result["text_regions"] = text_regions
             else:
                 result["error"] = "voice_changed"
         elif job["state"] == "SUCCEEDED":

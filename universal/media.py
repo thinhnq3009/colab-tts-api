@@ -32,7 +32,8 @@ def probe(path):
     data = json.loads(command(
         ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
          "-format_whitelist", "mov,matroska,webm,wav,mp3,flac,ogg", "-show_entries",
-         "format=duration,format_name:stream=codec_type,width,height", "-of", "json", str(path)],
+         "format=duration,format_name:stream=codec_type,width,height:stream_side_data=rotation",
+         "-of", "json", str(path)],
         timeout=30, capture=True,
     ))
     duration = round(1000 * float(data["format"]["duration"]))
@@ -116,9 +117,25 @@ async def blocking(func, *args, **kwargs):
         raise
 
 
-def extract_frames(media, directory, start, duration, roi):
-    x, y, width, height = roi
-    crop = f"crop=iw*{width}:ih*{height}:iw*{x}:ih*{y},fps=5,scale='min(1280,iw)':-2"
+def video_ocr_geometry(video, roi):
+    width, height = video["width"], video["height"]
+    rotation = next((entry["rotation"] for entry in video.get("side_data_list", []) if "rotation" in entry), 0)
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+    x, y, w, h = roi
+    left, top = min(width - 1, int(x * width)), min(height - 1, int(y * height))
+    crop_width = min(width - left, max(1, round(w * width)))
+    crop_height = min(height - top, max(1, round(h * height)))
+    scaled_width = min(1280, crop_width)
+    scaled_height = max(1, round(crop_height * scaled_width / crop_width))
+    return {"width": width, "height": height, "left": left, "top": top,
+            "crop_width": crop_width, "crop_height": crop_height,
+            "scaled_width": scaled_width, "scaled_height": scaled_height}
+
+
+def extract_frames(media, directory, start, duration, geometry):
+    crop = ("crop={crop_width}:{crop_height}:{left}:{top}:exact=1,fps=5,"
+            "scale={scaled_width}:{scaled_height}").format(**geometry)
     ffmpeg("-ss", start/1000, "-i", media, "-t", duration/1000, "-an", "-vf", crop,
            "-start_number", "0", directory / "frame-%03d.png", timeout=90)
     return sorted(directory.glob("frame-*.png"))
