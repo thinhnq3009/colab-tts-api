@@ -6,8 +6,6 @@ import logging
 import time
 from pathlib import Path
 
-from botocore.exceptions import ClientError
-
 from .config import MAX_BYTES
 from .queue import encode
 
@@ -71,6 +69,8 @@ class Storage:
                          reuse=True)
 
     def _put(self, body, key, size, sha, mime, *, reuse=False):
+        from botocore.exceptions import ClientError
+
         started = time.monotonic()
         encoded = base64.b64encode(bytes.fromhex(sha)).decode("ascii")
         try:

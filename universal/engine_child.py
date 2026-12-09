@@ -93,6 +93,8 @@ class TTSEngine:
 
         if profile:
             voice = deserialize_profile(Path(profile).read_bytes())
+        else:
+            voice = self.settings.voices[voice]
         if encoder_revision is not None and encoder_revision != self.settings.encoder_revision:
             raise ValueError("encoder_revision_unavailable")
         samples = []
