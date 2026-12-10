@@ -46,7 +46,11 @@ BATCH_DOCS = """Batch API cho OCR, STT, TTS và tạo giọng clone.
 
 Dùng curl hoặc Postman cho bước upload trực tiếp lên S3. Các request còn lại có thể chạy trong Swagger
 qua **Try it out**. Kết quả job có URL tải ký sẵn trong trường `download`.
+
+Các endpoint trong nhóm **Legacy playback (deprecated)** dành cho client cũ. Với Colab Batch,
+dùng `POST /v1/tts`, `GET /v1/health/ready` và các route `/v1/voices`.
 """
+LEGACY_TAG = ["Legacy playback (deprecated)"]
 PLAYBACK_RESPONSES = {
     302: {
         "description": "Issue a fresh S3 GET URL after a successful upload or cache hit.",
@@ -180,7 +184,7 @@ def create_app(
             {"name": "Batch processing", "description": "OCR, STT, TTS and asynchronous job results."},
             {"name": "Voice cloning", "description": "Voice catalog and tenant admin enrollment."},
             {"name": "Video", "description": "Multi-stage video transcription, translation and dubbing."},
-            {"name": "Legacy playback", "description": "Synchronous playback for live workers."},
+            {"name": LEGACY_TAG[0], "description": "Existing live clients only. New batch clients should use /v1."},
         ] if settings.universal_video_enabled else None,
         swagger_ui_parameters={"docExpansion": "list", "filter": True, "persistAuthorization": False},
         lifespan=lifespan,
@@ -210,7 +214,9 @@ def create_app(
     async def live():
         return {"status": "ok"}
 
-    @app.get("/api/tts/voices", tags=["Legacy playback"], summary="List enabled voice slugs for playback")
+    @app.get("/api/tts/voices", tags=LEGACY_TAG, deprecated=True,
+             summary="List voices for legacy playback",
+             description="For batch clients, use `GET /v1/voices`.")
     async def list_voices(
         request: Request,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
@@ -241,7 +247,10 @@ def create_app(
                                       "Use a voice's slug in the `voice` field of `POST /v1/tts`.")
         app.include_router(voice_routes(settings, voice_auth, prefix="/v1/voices"))
 
-    @app.get("/health/ready", tags=["Legacy playback"], responses={503: {"description": "Redis unavailable."}})
+    @app.get("/health/ready", tags=LEGACY_TAG, deprecated=True, summary="Check live playback readiness",
+             description="Reports readiness for the synchronous playback queue. "
+                         "For Colab Batch, use `GET /v1/health/ready`.",
+             responses={503: {"description": "Redis unavailable."}})
     async def ready(request: Request):
         try:
             async with asyncio.timeout(settings.redis_socket_timeout_ms / 1_000):
@@ -256,7 +265,10 @@ def create_app(
 
     @app.get(
         "/api/tts",
-        tags=["Legacy playback"],
+        tags=LEGACY_TAG,
+        deprecated=True,
+        description="Synchronous playback using the live worker queue. For Colab Batch use "
+                    "`POST /v1/tts` and poll `GET /v1/jobs/{job_id}` for the MP3.",
         status_code=302,
         response_class=RedirectResponse,
         responses=PLAYBACK_RESPONSES,

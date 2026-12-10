@@ -153,7 +153,12 @@ async def _read_metadata(request: Request) -> InitMetadata:
 
 
 def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices") -> APIRouter:
-    router = APIRouter(prefix=prefix, tags=["Voice cloning" if prefix == "/v1/voices" else "Legacy playback"])
+    legacy = prefix == "/api/tts/voices"
+    router = APIRouter(prefix=prefix, deprecated=legacy,
+                       tags=["Legacy playback (deprecated)" if legacy else "Voice cloning"])
+
+    def replacement(method: str, suffix: str = "") -> str:
+        return f"For batch clients, use `{method} /v1/voices{suffix}`. " if legacy else ""
 
     async def authorize(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(ADMIN_BEARER)],
@@ -170,7 +175,8 @@ def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices
     Admin = Annotated[str | Response, Depends(authorize)]
 
     @router.post("/clone", status_code=201, summary="Create or replay a voice upload request",
-                 description="Use the VoiceAdmin token. Submit metadata for a WAV or MP3 reference within the configured "
+                 description=replacement("POST", "/clone") +
+                             "Use the VoiceAdmin token. Submit metadata for a WAV or MP3 reference within the configured "
                              "duration limit (at most 30 seconds). If `upload` is returned, POST to its S3 URL as "
                              "multipart/form-data with all returned fields followed by the binary `file` field. "
                              "Keep the API bearer on dispatcher requests. Then call the voice's `/complete` endpoint.",
@@ -250,7 +256,8 @@ def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices
             return _error(503, "voice_service_unavailable")
 
     @router.post("/{voice_id}/complete", status_code=202, summary="Verify the uploaded reference and queue enrollment",
-                 description="Call after the S3 form upload succeeds. Poll the voice status using the same admin token.",
+                 description=replacement("POST", "/{voice_id}/complete") +
+                             "Call after the S3 form upload succeeds. Poll the voice status using the same admin token.",
                  response_model=CompleteVoiceResponse,
                  responses=AUTH_ERRORS | STATE_ERRORS)
     async def complete(request: Request, voice_id: str, tenant: Admin):
@@ -304,7 +311,8 @@ def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices
             return _error(503, "voice_service_unavailable")
 
     @router.get("/{voice_id}", summary="Read voice enrollment status", response_model=VoiceStatusResponse,
-                description="When status is `ready`, pass `id` as `voice` to `POST /v1/tts`. "
+                description=replacement("GET", "/{voice_id}") +
+                            "When status is `ready`, pass `id` as `voice` to `POST /v1/tts`. "
                             "If enrollment fails, inspect `error_code`.",
                 responses=AUTH_ERRORS)
     async def status(request: Request, voice_id: str, tenant: Admin):
@@ -321,6 +329,7 @@ def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices
         return JSONResponse(_status(record), headers=_status_headers(record["status"]))
 
     @router.delete("/{voice_id}", status_code=204, summary="Tombstone a voice and schedule artifact cleanup",
+                   description=replacement("DELETE", "/{voice_id}") or "Remove the voice from your tenant's catalog.",
                    responses=AUTH_ERRORS)
     async def remove(request: Request, voice_id: str, tenant: Admin):
         if isinstance(tenant, Response):

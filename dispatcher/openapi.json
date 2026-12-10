@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Universal AI Worker API",
-    "description": "Batch API cho OCR, STT, TTS và tạo giọng clone.\n\n1. **Kiểm tra Colab** bằng `GET /v1/health/ready`. Engine `cold` sẽ nạp model khi nhận việc.\n2. Bấm **Authorize** và nhập token tenant vào **HTTPBearer**. Nhập token admin cùng tenant vào **VoiceAdmin**\n   nếu cần tạo, kiểm tra hoặc xóa giọng clone. Dán giá trị token, Swagger sẽ thêm tiền tố `Bearer`.\n3. **TTS** dùng `POST /v1/tts`. **OCR/STT** gọi `POST /v1/uploads`, tải file gốc lên URL S3\n   rồi gửi metadata đó vào `POST /v1/ocr` hoặc `POST /v1/stt`.\n4. **Clone giọng** gọi `POST /v1/voices/clone`, upload mẫu qua form S3 rồi gọi `/complete`.\n   Khi giọng hiện `ready`, dùng ID đó trong trường `voice` của TTS.\n5. Gửi một `Idempotency-Key` mới cho mỗi nội dung mới. Với job xử lý, lấy `id` từ phản hồi\n   `202` và gọi `GET /v1/jobs/{job_id}` đến khi nhận được kết quả.\n\nDùng curl hoặc Postman cho bước upload trực tiếp lên S3. Các request còn lại có thể chạy trong Swagger\nqua **Try it out**. Kết quả job có URL tải ký sẵn trong trường `download`.\n",
+    "description": "Batch API cho OCR, STT, TTS và tạo giọng clone.\n\n1. **Kiểm tra Colab** bằng `GET /v1/health/ready`. Engine `cold` sẽ nạp model khi nhận việc.\n2. Bấm **Authorize** và nhập token tenant vào **HTTPBearer**. Nhập token admin cùng tenant vào **VoiceAdmin**\n   nếu cần tạo, kiểm tra hoặc xóa giọng clone. Dán giá trị token, Swagger sẽ thêm tiền tố `Bearer`.\n3. **TTS** dùng `POST /v1/tts`. **OCR/STT** gọi `POST /v1/uploads`, tải file gốc lên URL S3\n   rồi gửi metadata đó vào `POST /v1/ocr` hoặc `POST /v1/stt`.\n4. **Clone giọng** gọi `POST /v1/voices/clone`, upload mẫu qua form S3 rồi gọi `/complete`.\n   Khi giọng hiện `ready`, dùng ID đó trong trường `voice` của TTS.\n5. Gửi một `Idempotency-Key` mới cho mỗi nội dung mới. Với job xử lý, lấy `id` từ phản hồi\n   `202` và gọi `GET /v1/jobs/{job_id}` đến khi nhận được kết quả.\n\nDùng curl hoặc Postman cho bước upload trực tiếp lên S3. Các request còn lại có thể chạy trong Swagger\nqua **Try it out**. Kết quả job có URL tải ký sẵn trong trường `download`.\n\nCác endpoint trong nhóm **Legacy playback (deprecated)** dành cho client cũ. Với Colab Batch,\ndùng `POST /v1/tts`, `GET /v1/health/ready` và các route `/v1/voices`.\n",
     "version": "1.0.0"
   },
   "paths": {
@@ -28,9 +28,10 @@
     "/api/tts/voices": {
       "get": {
         "tags": [
-          "Legacy playback"
+          "Legacy playback (deprecated)"
         ],
-        "summary": "List enabled voice slugs for playback",
+        "summary": "List voices for legacy playback",
+        "description": "For batch clients, use `GET /v1/voices`.",
         "operationId": "list_voices_api_tts_voices_get",
         "responses": {
           "200": {
@@ -42,6 +43,7 @@
             }
           }
         },
+        "deprecated": true,
         "security": [
           {
             "HTTPBearer": []
@@ -52,11 +54,12 @@
     "/api/tts/voices/clone": {
       "post": {
         "tags": [
-          "Legacy playback"
+          "Legacy playback (deprecated)"
         ],
         "summary": "Create or replay a voice upload request",
-        "description": "Use the VoiceAdmin token. Submit metadata for a WAV or MP3 reference within the configured duration limit (at most 30 seconds). If `upload` is returned, POST to its S3 URL as multipart/form-data with all returned fields followed by the binary `file` field. Keep the API bearer on dispatcher requests. Then call the voice's `/complete` endpoint.",
+        "description": "For batch clients, use `POST /v1/voices/clone`. Use the VoiceAdmin token. Submit metadata for a WAV or MP3 reference within the configured duration limit (at most 30 seconds). If `upload` is returned, POST to its S3 URL as multipart/form-data with all returned fields followed by the binary `file` field. Keep the API bearer on dispatcher requests. Then call the voice's `/complete` endpoint.",
         "operationId": "initiate_api_tts_voices_clone_post",
+        "deprecated": true,
         "security": [
           {
             "VoiceAdmin": []
@@ -181,11 +184,12 @@
     "/api/tts/voices/{voice_id}/complete": {
       "post": {
         "tags": [
-          "Legacy playback"
+          "Legacy playback (deprecated)"
         ],
         "summary": "Verify the uploaded reference and queue enrollment",
-        "description": "Call after the S3 form upload succeeds. Poll the voice status using the same admin token.",
+        "description": "For batch clients, use `POST /v1/voices/{voice_id}/complete`. Call after the S3 form upload succeeds. Poll the voice status using the same admin token.",
         "operationId": "complete_api_tts_voices__voice_id__complete_post",
+        "deprecated": true,
         "security": [
           {
             "VoiceAdmin": []
@@ -247,11 +251,12 @@
     "/api/tts/voices/{voice_id}": {
       "get": {
         "tags": [
-          "Legacy playback"
+          "Legacy playback (deprecated)"
         ],
         "summary": "Read voice enrollment status",
-        "description": "When status is `ready`, pass `id` as `voice` to `POST /v1/tts`. If enrollment fails, inspect `error_code`.",
+        "description": "For batch clients, use `GET /v1/voices/{voice_id}`. When status is `ready`, pass `id` as `voice` to `POST /v1/tts`. If enrollment fails, inspect `error_code`.",
         "operationId": "status_api_tts_voices__voice_id__get",
+        "deprecated": true,
         "security": [
           {
             "VoiceAdmin": []
@@ -305,10 +310,12 @@
       },
       "delete": {
         "tags": [
-          "Legacy playback"
+          "Legacy playback (deprecated)"
         ],
         "summary": "Tombstone a voice and schedule artifact cleanup",
+        "description": "For batch clients, use `DELETE /v1/voices/{voice_id}`.",
         "operationId": "remove_api_tts_voices__voice_id__delete",
+        "deprecated": true,
         "security": [
           {
             "VoiceAdmin": []
@@ -357,9 +364,10 @@
     "/health/ready": {
       "get": {
         "tags": [
-          "Legacy playback"
+          "Legacy playback (deprecated)"
         ],
-        "summary": "Ready",
+        "summary": "Check live playback readiness",
+        "description": "Reports readiness for the synchronous playback queue. For Colab Batch, use `GET /v1/health/ready`.",
         "operationId": "ready_health_ready_get",
         "responses": {
           "200": {
@@ -373,16 +381,19 @@
           "503": {
             "description": "Redis unavailable."
           }
-        }
+        },
+        "deprecated": true
       }
     },
     "/api/tts": {
       "get": {
         "tags": [
-          "Legacy playback"
+          "Legacy playback (deprecated)"
         ],
         "summary": "Wait for speech and redirect to a private S3 object",
+        "description": "Synchronous playback using the live worker queue. For Colab Batch use `POST /v1/tts` and poll `GET /v1/jobs/{job_id}` for the MP3.",
         "operationId": "playback_api_tts_get",
+        "deprecated": true,
         "security": [
           {
             "HTTPBearer": []
@@ -1647,6 +1658,7 @@
           "Voice cloning"
         ],
         "summary": "Tombstone a voice and schedule artifact cleanup",
+        "description": "Remove the voice from your tenant's catalog.",
         "operationId": "remove_v1_voices__voice_id__delete",
         "security": [
           {
@@ -2494,8 +2506,8 @@
       "description": "Multi-stage video transcription, translation and dubbing."
     },
     {
-      "name": "Legacy playback",
-      "description": "Synchronous playback for live workers."
+      "name": "Legacy playback (deprecated)",
+      "description": "Existing live clients only. New batch clients should use /v1."
     }
   ]
 }
