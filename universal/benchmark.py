@@ -126,7 +126,8 @@ async def trial(mode, index, root, fixtures, pins, timeout):
     run_dir.mkdir()
     redis_port = port()
     url = f"redis://127.0.0.1:{redis_port}/0"
-    env = {**os.environ, "UAI_BENCHMARK_ONLY": "1", "UAI_BENCHMARK_MARKER": uuid4().hex,
+    env = {**os.environ, "UAI_BENCHMARK_ONLY": "1", "UAI_ENABLE_VOICE_CLONE": "0",
+           "UAI_BENCHMARK_MARKER": uuid4().hex,
            "REDIS_URL": url, "WORKER_MODE": "batch", "SCHEDULER_MODE": mode,
            "UAI_LOCAL_CACHE": str(run_dir / "models"), "UAI_SCRATCH": str(run_dir / "scratch")}
     # Clone fixtures can supply a private snapshot of existing registry hashes. The snapshot

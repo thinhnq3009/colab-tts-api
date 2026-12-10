@@ -7,7 +7,7 @@ import secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from init_runtime import CONNECTION_COMMANDS, VIDEO_COMMANDS
+from init_runtime import CONNECTION_COMMANDS, VIDEO_COMMANDS, batch_enrollment_selector
 
 
 def read_env(path):
@@ -25,7 +25,7 @@ def commands(raw):
     return " ".join("+" + command for command in raw.split())
 
 
-def prepare(config, output):
+def prepare(config, output, *, upgrade_voice_clone=False):
     compose = read_env(config / "compose.env")
     if compose.get("TTS_COMPOSE_PROJECT", "").strip("'\"") != "tts-staging":
         raise ValueError("Expected the tts-staging Compose project")
@@ -37,6 +37,9 @@ def prepare(config, output):
     if redis_url.scheme != "rediss" or not redis_url.hostname or redis_url.username != "worker":
         raise ValueError("Expected the legacy staging TLS worker URL")
     worker_path = config / "video-worker.env"
+    if upgrade_voice_clone:
+        upgrade_enrollment(config, output, namespace, worker_path)
+        return
     if worker_path.exists():
         raise FileExistsError("The staging video worker env already exists")
     password = secrets.token_hex(32)
@@ -60,9 +63,27 @@ def prepare(config, output):
     write_private(output / "video-worker.env", "".join(f"{key}={value}\n" for key, value in fields.items()))
 
 
+def upgrade_enrollment(config, output, namespace, worker_path):
+    video = read_env(worker_path)
+    if video.get("REDIS_NAMESPACE") != namespace or urlsplit(video["REDIS_URL"]).username != "video-worker":
+        raise ValueError("Expected the existing staging video worker environment")
+    lines = (config / "redis/users.acl").read_text(encoding="utf-8").splitlines()
+    actors = [index for index, line in enumerate(lines) if line.startswith("user video-worker ")]
+    if len(actors) != 1:
+        raise ValueError("Expected one video-worker ACL rule")
+    index = actors[0]
+    selector = batch_enrollment_selector(namespace)
+    if selector not in lines[index]:
+        lines[index] += " " + selector
+    video["UAI_ENABLE_VOICE_CLONE"] = "1"
+    write_private(output / "users.acl", "\n".join(lines) + "\n")
+    write_private(output / "video-worker.env", "".join(f"{k}={v}\n" for k, v in video.items()))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("/etc/tts/staging"))
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--upgrade-voice-clone", action="store_true")
     args = parser.parse_args()
-    prepare(args.config, args.output)
+    prepare(args.config, args.output, upgrade_voice_clone=args.upgrade_voice_clone)

@@ -19,6 +19,9 @@ def main():
                     if line.strip() and not line.lstrip().startswith("#"))
     fields = ("REDIS_URL", "REDIS_NAMESPACE", "S3_REGION", "S3_BUCKET", "S3_AUDIO_PREFIX")
     payload = {key: settings[key] for key in fields}
+    for key in ("TTS_VOICE_STORAGE_PREFIX", "UAI_ENABLE_VOICE_CLONE", "S3_ENDPOINT_URL", "UAI_S3_PROBE_KEY"):
+        if key in settings:
+            payload[key] = settings[key]
     if urlsplit(payload["REDIS_URL"]).scheme != "rediss":
         parser.error("The staging worker requires Redis TLS")
     creds = json.loads(args.credentials.read_bytes())["Credentials"]

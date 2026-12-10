@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from redis.exceptions import RedisError
@@ -18,6 +19,7 @@ from .storage import IntegrityError, Storage
 
 ID = r"^[0-9a-f]{32}$"
 SHA = r"^[0-9a-f]{64}$"
+BATCH_CAPABILITIES = ("ocr", "stt", "tts", "voice_clone")
 INPUT_TYPES = Literal["video/mp4", "video/webm", "audio/wav", "audio/mpeg", "audio/flac",
                       "audio/mp4", "audio/ogg", "image/png", "image/jpeg"]
 RequestId = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
@@ -79,6 +81,17 @@ class Speech(BaseModel):
     priority: int = Field(default=0, ge=0, le=3)
 
 
+class Capability(BaseModel):
+    available: bool
+    state: Literal["worker_offline", "disabled", "loading", "cold", "warm"]
+
+
+class BatchReadiness(BaseModel):
+    status: Literal["ok", "degraded", "worker_offline", "queue_unavailable"]
+    workers_available: bool
+    capabilities: dict[str, Capability]
+
+
 def media_key(tenant, digest):
     return f"uai/v1/{tenant}/input/{digest}"
 
@@ -102,6 +115,36 @@ def router(settings, auth):
 
     api.dependencies.append(Depends(no_store))
     Tenant = Annotated[str, Depends(tenant_id)]
+
+    @api.get("/health/ready", response_model=BatchReadiness,
+             responses={503: {"description": "Batch worker or queue unavailable.", "model": BatchReadiness}})
+    async def batch_ready(request: Request):
+        try:
+            raw = await request.app.state.video_queue.redis.get(NAMESPACE + "heartbeat")
+        except (RedisError, OSError, TimeoutError):
+            return JSONResponse({"status": "queue_unavailable", "workers_available": False,
+                                 "capabilities": {}}, status_code=503, headers={"Cache-Control": "no-store"})
+        heartbeat = json.loads(raw) if raw else {}
+        configured = set(heartbeat.get("configured", ()))
+        loading = set(heartbeat.get("loading", ()))
+        warm = set(heartbeat.get("warm", ()))
+        capabilities = {}
+        for kind in BATCH_CAPABILITIES:
+            if not heartbeat:
+                state = "worker_offline"
+            elif kind not in configured or (kind == "voice_clone" and not settings.voice_clone_enabled):
+                state = "disabled"
+            elif kind in loading:
+                state = "loading"
+            else:
+                state = "warm" if kind in warm else "cold"
+            capabilities[kind] = {"available": state in {"loading", "warm", "cold"}, "state": state}
+        status = "ok" if all(cap["available"] for cap in capabilities.values()) else "degraded"
+        return JSONResponse(
+            {"status": status if heartbeat else "worker_offline",
+             "workers_available": bool(heartbeat), "capabilities": capabilities},
+            status_code=200 if heartbeat else 503, headers={"Cache-Control": "no-store"},
+        )
 
     @api.post("/video/uploads")
     @api.post("/uploads")

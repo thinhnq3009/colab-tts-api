@@ -65,6 +65,45 @@ class MetadataStore:
         return "private-version", '"private-etag"'
 
 
+@pytest.mark.asyncio
+async def test_batch_voice_routes_share_registry_and_report_readiness(redis_url, monkeypatch):
+    from redis.asyncio import Redis
+    from universal.queue import NAMESPACE, encode
+
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setenv("UAI_AWS_ACCESS_KEY_ID", "test-batch")
+    monkeypatch.setenv("UAI_AWS_SECRET_ACCESS_KEY", "test-batch-secret")
+    monkeypatch.delenv("UAI_AWS_SESSION_TOKEN", raising=False)
+    store = MetadataStore()
+    settings = settings_for(redis_url, universal_video_enabled=True)
+    async with running_clone_app(settings, store) as (_, client), Redis.from_url(redis_url) as redis:
+        heartbeat = NAMESPACE + "heartbeat"
+        await redis.delete(heartbeat)
+        assert (await client.get("/v1/health/ready")).json()["status"] == "worker_offline"
+        await redis.set(heartbeat, encode({"configured": ["ocr", "stt", "tts", "voice_clone"],
+                                           "warm": ["ocr"], "loading": ["stt"]}), ex=10)
+        try:
+            ready = (await client.get("/v1/health/ready")).json()
+            assert ready["status"] == "ok"
+            assert [ready["capabilities"][kind]["state"] for kind in ("ocr", "stt", "tts", "voice_clone")] == [
+                "warm", "loading", "cold", "cold",
+            ]
+            headers = {**auth(ADMIN_KEY), "Idempotency-Key": "batch-enrollment"}
+            endpoint = "/v1/voices/clone"
+            denied = await client.post(endpoint, json=metadata(), headers={**headers, **auth(API_KEY)})
+            assert denied.status_code == 403
+            created = await client.post(endpoint, json=metadata(), headers=headers)
+            assert created.status_code == 201, created.text
+            voice_id = created.json()["id"]
+            assert (await init_voice(client, key="batch-enrollment")).json()["id"] == voice_id
+            reference = next(iter(store.issued))
+            store.objects[reference] = store.issued[reference]
+            assert (await client.post(f"/v1/voices/{voice_id}/complete", headers=headers)).status_code == 202
+            assert (await client.get(f"/v1/voices/{voice_id}", headers=headers)).json()["status"] == "queued"
+        finally:
+            await redis.delete(heartbeat)
+
+
 @asynccontextmanager
 async def running_clone_app(settings, voice_storage=None, signer=None):
     async def unexpected_sign(key):

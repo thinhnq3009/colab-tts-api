@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 import sys
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -11,6 +12,8 @@ from urllib.parse import urlsplit
 from redis.asyncio import Redis
 from worker.config import WorkerSettings
 from worker.storage import S3Store
+from worker.voice_enrollment import VoiceEnrollment
+from shared.voice_registry import VoiceRegistry
 from shared.voices import compatibility
 
 from .config import engine_limits, flag, gate_pair, model_peaks, revisions
@@ -22,7 +25,7 @@ from .scheduler import BatchController, Scheduler, sample
 from .storage import Storage
 from .supervisor import Supervisor
 from .translation import Translation
-from .voice import Voices
+from .voice import Voices, enroll_with_model
 
 LOG = logging.getLogger(__name__)
 
@@ -82,6 +85,14 @@ async def main_async(command_name):
     redis = Redis.from_url(settings.redis_url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2)
     s3 = S3Store(settings)
     try:
+        enrollment = None
+        if flag("UAI_ENABLE_VOICE_CLONE"):
+            if "tts" not in models or settings.model_device == "cpu" or flag("UAI_BENCHMARK_ONLY"):
+                raise ValueError("Batch voice enrollment requires the CUDA TTS engine outside benchmarks")
+            registry = VoiceRegistry(redis, settings.namespace)
+            await registry.setup(pins["tts"])
+            infer = partial(enroll_with_model, models["tts"], settings.clone_timeout_ms / 1_000)
+            enrollment = VoiceEnrollment(settings, registry, s3, infer)
         if flag("UAI_BENCHMARK_ONLY"):
             marker = os.getenv("UAI_BENCHMARK_MARKER")
             if not marker or await redis.get(NAMESPACE + "benchmark") != marker:
@@ -105,7 +116,8 @@ async def main_async(command_name):
                                   minimum_ram=int(os.getenv("UAI_MIN_RAM_MIB", "1024"))*1024**2,
                                   quantum=float(os.getenv("UAI_PHASE_QUANTUM", "60")),
                                   max_wait=float(os.getenv("UAI_MAX_WAIT", "120")))
-            supervisor = Supervisor(queue, scheduler, pipeline, lease_ms=int(os.getenv("UAI_LEASE_MS", "45000")),
+            supervisor = Supervisor(queue, scheduler, pipeline, enrollment=enrollment,
+                                    lease_ms=int(os.getenv("UAI_LEASE_MS", "45000")),
                                     heartbeat_ms=int(os.getenv("UAI_HEARTBEAT_MS", "5000")),
                                     drain=int(os.getenv("UAI_DRAIN_SECONDS", "30")))
             await supervisor.run(stop)

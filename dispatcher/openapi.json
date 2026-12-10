@@ -460,6 +460,935 @@
           }
         ]
       }
+    },
+    "/v1/health/ready": {
+      "get": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Batch Ready",
+        "operationId": "batch_ready_v1_health_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchReadiness"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Batch worker or queue unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchReadiness"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/uploads": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Upload",
+        "operationId": "upload_v1_uploads_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Upload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v1/video/uploads": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Upload",
+        "operationId": "upload_v1_video_uploads_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Upload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v1/ocr": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Submit Ocr",
+        "operationId": "submit_ocr_v1_ocr_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OCR"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/stt": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Submit Stt",
+        "operationId": "submit_stt_v1_stt_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Recognition"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tts": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Submit Tts",
+        "operationId": "submit_tts_v1_tts_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Speech"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/video/jobs": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Submit",
+        "operationId": "submit_v1_video_jobs_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Job"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Status",
+        "operationId": "status_v1_jobs__job_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/video/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Status",
+        "operationId": "status_v1_video_jobs__job_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/video/jobs/{job_id}/retry": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Transition",
+        "operationId": "transition_v1_video_jobs__job_id__retry_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/video/jobs/{job_id}/cancel": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Transition",
+        "operationId": "transition_v1_video_jobs__job_id__cancel_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/retry": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Transition",
+        "operationId": "transition_v1_jobs__job_id__retry_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/cancel": {
+      "post": {
+        "tags": [
+          "universal-ai"
+        ],
+        "summary": "Transition",
+        "operationId": "transition_v1_jobs__job_id__cancel_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/voices": {
+      "get": {
+        "summary": "List available TTS voices",
+        "operationId": "list_voices_v1_voices_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v1/voices/clone": {
+      "post": {
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "Create or replay a voice upload request",
+        "operationId": "initiate_v1_voices_clone_post",
+        "security": [
+          {
+            "VoiceAdmin": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InitVoiceResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Bearer credentials required."
+          },
+          "403": {
+            "description": "Tenant voice administrator scope required."
+          },
+          "404": {
+            "description": "Voice unavailable to this tenant, or cloning disabled."
+          },
+          "503": {
+            "description": "Redis or S3 unavailable."
+          },
+          "409": {
+            "description": "Current voice, idempotency key or reference metadata conflicts with the request."
+          },
+          "429": {
+            "description": "Enrollment quota or rate limit exceeded."
+          },
+          "400": {
+            "description": "Invalid metadata, consent or idempotency key."
+          },
+          "413": {
+            "description": "Declared reference exceeds allowed size."
+          },
+          "415": {
+            "description": "Reference type must be WAV or MP3."
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "title": "Name",
+                    "type": "string"
+                  },
+                  "content_type": {
+                    "title": "Content Type",
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "title": "Size Bytes",
+                    "type": "integer"
+                  },
+                  "sha256": {
+                    "title": "Sha256",
+                    "type": "string"
+                  },
+                  "denoise": {
+                    "default": true,
+                    "title": "Denoise",
+                    "type": "boolean"
+                  },
+                  "consent_confirmed": {
+                    "title": "Consent Confirmed",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "content_type",
+                  "size_bytes",
+                  "sha256",
+                  "consent_confirmed"
+                ],
+                "title": "InitMetadata",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/voices/{voice_id}/complete": {
+      "post": {
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "Verify the uploaded reference and queue enrollment",
+        "operationId": "complete_v1_voices__voice_id__complete_post",
+        "security": [
+          {
+            "VoiceAdmin": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "voice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Voice Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompleteVoiceResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Bearer credentials required."
+          },
+          "403": {
+            "description": "Tenant voice administrator scope required."
+          },
+          "404": {
+            "description": "Voice unavailable to this tenant, or cloning disabled."
+          },
+          "503": {
+            "description": "Redis or S3 unavailable."
+          },
+          "409": {
+            "description": "Current voice, idempotency key or reference metadata conflicts with the request."
+          },
+          "429": {
+            "description": "Enrollment quota or rate limit exceeded."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/voices/{voice_id}": {
+      "get": {
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "Read voice enrollment status",
+        "operationId": "status_v1_voices__voice_id__get",
+        "security": [
+          {
+            "VoiceAdmin": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "voice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Voice Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Bearer credentials required."
+          },
+          "403": {
+            "description": "Tenant voice administrator scope required."
+          },
+          "404": {
+            "description": "Voice unavailable to this tenant, or cloning disabled."
+          },
+          "503": {
+            "description": "Redis or S3 unavailable."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "Tombstone a voice and schedule artifact cleanup",
+        "operationId": "remove_v1_voices__voice_id__delete",
+        "security": [
+          {
+            "VoiceAdmin": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "voice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Voice Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Bearer credentials required."
+          },
+          "403": {
+            "description": "Tenant voice administrator scope required."
+          },
+          "404": {
+            "description": "Voice unavailable to this tenant, or cloning disabled."
+          },
+          "503": {
+            "description": "Redis or S3 unavailable."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -705,6 +1634,304 @@
           "updated_at"
         ],
         "title": "VoiceStatusResponse"
+      },
+      "BatchReadiness": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "degraded",
+              "worker_offline",
+              "queue_unavailable"
+            ],
+            "title": "Status"
+          },
+          "workers_available": {
+            "type": "boolean",
+            "title": "Workers Available"
+          },
+          "capabilities": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Capability"
+            },
+            "type": "object",
+            "title": "Capabilities"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "workers_available",
+          "capabilities"
+        ],
+        "title": "BatchReadiness"
+      },
+      "Capability": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "worker_offline",
+              "disabled",
+              "loading",
+              "cold",
+              "warm"
+            ],
+            "title": "State"
+          }
+        },
+        "type": "object",
+        "required": [
+          "available",
+          "state"
+        ],
+        "title": "Capability"
+      },
+      "Job": {
+        "properties": {
+          "media": {
+            "$ref": "#/components/schemas/Upload"
+          },
+          "source_mode": {
+            "type": "string",
+            "enum": [
+              "ocr",
+              "stt",
+              "hybrid"
+            ],
+            "title": "Source Mode"
+          },
+          "source_language": {
+            "type": "string",
+            "pattern": "^[A-Za-z-]{2,24}$",
+            "title": "Source Language",
+            "default": "auto"
+          },
+          "output": {
+            "type": "string",
+            "enum": [
+              "transcript",
+              "translation",
+              "video"
+            ],
+            "title": "Output",
+            "default": "transcript"
+          },
+          "target_language": {
+            "type": "string",
+            "pattern": "^[A-Za-z-]{2,24}$",
+            "title": "Target Language",
+            "default": "vi"
+          },
+          "voice": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice"
+          },
+          "roi": {
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Roi",
+            "default": [
+              0.0,
+              0.65,
+              1.0,
+              0.35
+            ]
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Priority",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "media",
+          "source_mode"
+        ],
+        "title": "Job"
+      },
+      "OCR": {
+        "properties": {
+          "media": {
+            "$ref": "#/components/schemas/Upload"
+          },
+          "source_language": {
+            "type": "string",
+            "pattern": "^[A-Za-z-]{2,24}$",
+            "title": "Source Language",
+            "default": "auto"
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Priority",
+            "default": 0
+          },
+          "roi": {
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Roi",
+            "default": [
+              0,
+              0,
+              1,
+              1
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "media"
+        ],
+        "title": "OCR"
+      },
+      "Recognition": {
+        "properties": {
+          "media": {
+            "$ref": "#/components/schemas/Upload"
+          },
+          "source_language": {
+            "type": "string",
+            "pattern": "^[A-Za-z-]{2,24}$",
+            "title": "Source Language",
+            "default": "auto"
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Priority",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "media"
+        ],
+        "title": "Recognition"
+      },
+      "Speech": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 1500,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "voice": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice"
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Priority",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "Speech"
+      },
+      "Upload": {
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Sha256"
+          },
+          "size": {
+            "type": "integer",
+            "maximum": 536870912.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Size"
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "video/mp4",
+              "video/webm",
+              "audio/wav",
+              "audio/mpeg",
+              "audio/flac",
+              "audio/mp4",
+              "audio/ogg",
+              "image/png",
+              "image/jpeg"
+            ],
+            "title": "Content Type"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "sha256",
+          "size",
+          "content_type"
+        ],
+        "title": "Upload"
       }
     },
     "securitySchemes": {

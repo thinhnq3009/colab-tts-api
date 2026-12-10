@@ -1,0 +1,372 @@
+{
+  "info": {
+    "name": "Universal AI Batch",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Use the staging base URL for acceptance. Use a new idempotency key for each distinct submission and keep the same key when retrying it. Signed uploads go directly to S3."
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{api_token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "https://tts.thinhnq.io.vn"
+    },
+    {
+      "key": "api_token",
+      "value": ""
+    },
+    {
+      "key": "voice_admin_token",
+      "value": ""
+    },
+    {
+      "key": "media_sha256",
+      "value": ""
+    },
+    {
+      "key": "media_size",
+      "value": "0"
+    },
+    {
+      "key": "media_content_type",
+      "value": "image/png"
+    },
+    {
+      "key": "ocr_key",
+      "value": ""
+    },
+    {
+      "key": "stt_key",
+      "value": ""
+    },
+    {
+      "key": "tts_key",
+      "value": ""
+    },
+    {
+      "key": "clone_tts_key",
+      "value": ""
+    },
+    {
+      "key": "enrollment_key",
+      "value": ""
+    },
+    {
+      "key": "voice_size",
+      "value": "0"
+    },
+    {
+      "key": "voice_sha256",
+      "value": ""
+    },
+    {
+      "key": "voice_consent_confirmed",
+      "value": "false"
+    },
+    {
+      "key": "voice_id",
+      "value": ""
+    },
+    {
+      "key": "job_id",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "Batch readiness",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/v1/health/ready",
+        "header": [],
+        "auth": {
+          "type": "noauth"
+        }
+      }
+    },
+    {
+      "name": "Request media upload",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/uploads",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"sha256\": \"{{media_sha256}}\",\n  \"size\": {{media_size}},\n  \"content_type\": \"{{media_content_type}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "description": "PUT the binary media to the returned URL with every returned header before submitting OCR or STT."
+      }
+    },
+    {
+      "name": "Submit OCR",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/ocr",
+        "header": [
+          {
+            "key": "Idempotency-Key",
+            "value": "{{ocr_key}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"media\":{\n  \"sha256\": \"{{media_sha256}}\",\n  \"size\": {{media_size}},\n  \"content_type\": \"{{media_content_type}}\"\n}}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.response.to.have.status(202);",
+              "if (pm.response.code === 202) pm.collectionVariables.set(\"job_id\", pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Submit STT",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/stt",
+        "header": [
+          {
+            "key": "Idempotency-Key",
+            "value": "{{stt_key}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"media\":{\n  \"sha256\": \"{{media_sha256}}\",\n  \"size\": {{media_size}},\n  \"content_type\": \"{{media_content_type}}\"\n}}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.response.to.have.status(202);",
+              "if (pm.response.code === 202) pm.collectionVariables.set(\"job_id\", pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Submit preset TTS",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/tts",
+        "header": [
+          {
+            "key": "Idempotency-Key",
+            "value": "{{tts_key}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"text\": \"Xin chào.\",\n  \"voice\": \"ngoc-huyen\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.response.to.have.status(202);",
+              "if (pm.response.code === 202) pm.collectionVariables.set(\"job_id\", pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Start voice enrollment",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/voices/clone",
+        "header": [
+          {
+            "key": "Idempotency-Key",
+            "value": "{{enrollment_key}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{voice_admin_token}}",
+              "type": "string"
+            }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"name\": \"Giọng mẫu\",\n  \"content_type\": \"audio/wav\",\n  \"size_bytes\": {{voice_size}},\n  \"sha256\": \"{{voice_sha256}}\",\n  \"denoise\": true,\n  \"consent_confirmed\": {{voice_consent_confirmed}}\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "description": "Set voice_consent_confirmed to true only with permission to clone the voice. POST the returned fields and the reference as file to the returned S3 URL."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.response.to.have.status(201);",
+              "if (pm.response.code === 201) pm.collectionVariables.set(\"voice_id\", pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Complete voice upload",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/voices/{{voice_id}}/complete",
+        "header": [],
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{voice_admin_token}}",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Read voice status",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/v1/voices/{{voice_id}}",
+        "header": [],
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{voice_admin_token}}",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "List available voices",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/v1/voices",
+        "header": []
+      }
+    },
+    {
+      "name": "Submit cloned TTS",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/v1/tts",
+        "header": [
+          {
+            "key": "Idempotency-Key",
+            "value": "{{clone_tts_key}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"text\": \"Xin chào.\",\n  \"voice\": \"{{voice_id}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.response.to.have.status(202);",
+              "if (pm.response.code === 202) pm.collectionVariables.set(\"job_id\", pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Read job and signed downloads",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/v1/jobs/{{job_id}}",
+        "header": []
+      }
+    }
+  ]
+}

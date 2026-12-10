@@ -152,8 +152,8 @@ async def _read_metadata(request: Request) -> InitMetadata:
     return InitMetadata.model_validate_json(body)
 
 
-def voice_routes(settings: Settings, auth: VoiceAuth) -> APIRouter:
-    router = APIRouter(prefix="/api/tts/voices", tags=["Voice cloning"])
+def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices") -> APIRouter:
+    router = APIRouter(prefix=prefix, tags=["Voice cloning"])
 
     async def authorize(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(ADMIN_BEARER)],

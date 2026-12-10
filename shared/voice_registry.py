@@ -81,7 +81,7 @@ class VoiceRegistry:
         return bool(await self._run("delete", tenant, voice_id))
 
     async def claim(self, worker_id: str, compatibility: str, lease_ms: int,
-                    max_attempts: int, block_ms: int) -> CloneClaim | None:
+                    max_attempts: int, block_ms: int | None) -> CloneClaim | None:
         stream = self.stream(compatibility)
         reply = await self.redis.xautoclaim(
             stream, GROUP, CONSUMER, lease_ms, self.cursors.get(compatibility, "0-0"), count=1,
@@ -89,7 +89,8 @@ class VoiceRegistry:
         self.cursors[compatibility], messages = reply[:2]
         if not messages:
             streams = await self.redis.xreadgroup(
-                GROUP, CONSUMER, {stream: ">"}, count=1, block=max(1, block_ms),
+                GROUP, CONSUMER, {stream: ">"}, count=1,
+                block=None if block_ms is None else max(1, block_ms),
             )
             if not streams:
                 return None
@@ -104,6 +105,19 @@ class VoiceRegistry:
         encoded, now = reply
         data = json.loads(encoded)
         return CloneClaim(tenant, voice_id, token, int(data["deadline_ms"]), data, int(now))
+
+    async def has_ready(self, compatibility: str, lease_ms: int) -> bool:
+        stream = self.stream(compatibility)
+        groups = await self.redis.xinfo_groups(stream)
+        group = next(info for info in groups if info["name"] == GROUP)
+        lag = group.get("lag")
+        if lag is None:
+            lag = (await self.redis.xlen(stream)) - group["pending"]
+        if lag > 0:
+            return True
+        return bool(group["pending"] and await self.redis.xpending_range(
+            stream, GROUP, "-", "+", 1, idle=lease_ms,
+        ))
 
     async def renew(self, claim: CloneClaim, lease_ms: int) -> bool:
         return bool(await self._run("renew", claim.tenant, claim.voice_id, claim.token, lease_ms))

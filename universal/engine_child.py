@@ -111,6 +111,13 @@ class TTSEngine:
     def warm(self, path):
         self.run([{"text": "Xin chào.", "path": str(path / "warm.mp3")}], "truc-ly")
 
+    def enroll(self, reference, denoise, destination):
+        from worker.profile_cache import serialize_profile
+
+        profile = self.model.enroll_reference(Path(reference), denoise)
+        Path(destination).write_bytes(serialize_profile(profile))
+        return True
+
 
 def main():
     kind, revision, scratch = sys.argv[1:]
@@ -135,7 +142,10 @@ def main():
             reply({"ready": True})
             for line in sys.stdin:
                 request = json.loads(line)
-                reply({"result": engine.run(**request)})
+                if kind == "tts" and "enroll" in request:
+                    reply({"result": engine.enroll(**request["enroll"])})
+                else:
+                    reply({"result": engine.run(**request)})
         except Exception as error:
             marker = re.sub(r"[^a-z]", "", (str(error) + " " + type(error).__name__).lower())
             oom = "outofmemory" in marker or "resourceexhausted" in marker

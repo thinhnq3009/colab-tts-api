@@ -1,39 +1,33 @@
 import asyncio
-import hashlib
 import logging
 import re
 import tempfile
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol
 
 import numpy as np
 from botocore.exceptions import ConnectionError as S3ConnectionError
 from botocore.exceptions import ClientError, HTTPClientError
-from redis.exceptions import RedisError
-
 from shared.queue import Claim, Queue
-from shared.voice_registry import CloneClaim, VoiceRegistry
+from shared.voice_registry import VoiceRegistry
 from shared.voices import (
-    CLONE_ID, CLONE_PREFIX, TENANT_ID, VoiceRef, attempt_prefix, clone_playback_namespace, compatibility,
+    CLONE_ID, CLONE_PREFIX, TENANT_ID, VoiceRef, clone_playback_namespace, compatibility,
 )
 
 from .audio import SAMPLE_RATE, encode_mp3
 from .config import WorkerSettings
-from .enrollment import EnrollmentError, normalize_reference
 from .model import EngineUnavailable
 from .profile_cache import (
     MANIFEST_MAX_BYTES, PROFILE_MAX_BYTES, ProfileCache, VoiceProfile,
-    profile_manifest, serialize_profile, verify_profile,
+    profile_manifest, verify_profile,
 )
 from .storage import UploadError
+from .voice_enrollment import REDIS_ERRORS, VoiceEnrollment, _blocking, _sleep_or_wake
 
 
 LOGGER = logging.getLogger(__name__)
-REDIS_ERRORS = (RedisError, OSError, TimeoutError)
 HEX_ID = re.compile(r"[0-9a-f]{32}")
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -56,32 +50,6 @@ class Store(Protocol):
     def put_private(self, key: str, data: bytes, content_type: str) -> None: ...
 
     def delete_private(self, key: str, all_versions: bool) -> None: ...
-
-
-@contextmanager
-def _clone_phase(phase: str):
-    started = time.perf_counter()
-    try:
-        yield
-    finally:
-        LOGGER.info("clone_phase phase=%s duration_ms=%.1f", phase, (time.perf_counter() - started) * 1_000)
-
-
-async def _sleep_or_wake(event: asyncio.Event, seconds: float) -> None:
-    try:
-        await asyncio.wait_for(event.wait(), seconds)
-    except TimeoutError:
-        pass
-
-
-async def _blocking(func, *args, **kwargs):
-    # Keep any per-job files and the model lock alive until the bounded call exits.
-    task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await asyncio.gather(task, return_exceptions=True)
-        raise
 
 
 class Worker:
@@ -112,6 +80,7 @@ class Worker:
             settings.enable_enrollment or settings.enable_clone_playback or settings.enable_voice_cleanup
         ):
             self.registry = VoiceRegistry(queue.redis, queue.namespace)
+        self.enrollment = VoiceEnrollment(settings, self.registry, store, self._infer_reference)
         self._profiles = ProfileCache(settings.profile_cache_max_entries, settings.profile_cache_max_bytes)
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -128,7 +97,7 @@ class Worker:
                         LOGGER.warning("voice_enrollment_shares_model_with_playback")
                     group.create_task(self._enroll(stop))
                 if self.settings.enable_voice_cleanup:
-                    group.create_task(self._cleanup(stop))
+                    group.create_task(self.enrollment.cleanup(stop))
                 await stop.wait()
                 self._wake_heartbeat.set()
         finally:
@@ -194,37 +163,6 @@ class Worker:
             if claim is not None:
                 await self._process(claim, queue)
 
-    async def _lease(self, renew: Callable[[], Awaitable[bool]], lease_ms: int, lost: asyncio.Event) -> None:
-        interval = min(self.settings.heartbeat_ms, lease_ms / 3) / 1_000
-        retry = self.settings.reconnect_min_ms / 1_000
-        expires = asyncio.get_running_loop().time() + lease_ms / 1_000
-        delay = interval
-        while not lost.is_set():
-            await _sleep_or_wake(lost, delay)
-            if lost.is_set():
-                break
-            started = asyncio.get_running_loop().time()
-            try:
-                valid = await renew()
-            except REDIS_ERRORS:
-                if asyncio.get_running_loop().time() >= expires:
-                    lost.set()
-                delay = min(retry, interval)
-                continue
-            if not valid:
-                lost.set()
-                break
-            expires = started + lease_ms / 1_000
-            delay = interval
-
-    async def _until_lost(self, action: Callable[[], Awaitable[bool]], lost: asyncio.Event) -> bool:
-        while not lost.is_set():
-            try:
-                return await action()
-            except REDIS_ERRORS:
-                await _sleep_or_wake(lost, self.settings.reconnect_min_ms / 1_000)
-        return False
-
     def _parameters(self, claim: Claim, *, clone_lane: bool = False) -> tuple[str, str, float, float, float]:
         settings = self.settings
         payload = claim.payload
@@ -288,7 +226,7 @@ class Worker:
         queue = queue or self.queue
         settings = self.settings
         lost = asyncio.Event()
-        renewer = asyncio.create_task(self._lease(lambda: queue.renew(claim, settings.lease_ms), settings.lease_ms, lost))
+        renewer = asyncio.create_task(self.enrollment._lease(lambda: queue.renew(claim, settings.lease_ms), settings.lease_ms, lost))
         try:
             await self._deliver(claim, lost, queue)
         except Exception as error:
@@ -298,7 +236,7 @@ class Worker:
                 retry = True
             if isinstance(error, UploadError):
                 retry = error.retry
-            await self._until_lost(lambda: queue.fail(claim, retry, settings.max_attempts), lost)
+            await self.enrollment._until_lost(lambda: queue.fail(claim, retry, settings.max_attempts), lost)
             if isinstance(error, EngineUnavailable):
                 # Exit the unhealthy runtime so active replicas can handle further jobs.
                 raise
@@ -315,7 +253,7 @@ class Worker:
         if clone:
             voice, cache_hit, ref = await self._profile(claim.payload.get("voice_tenant"), voice_id, claim.payload)
         async with self._engine_lock:
-            if not await self._until_lost(lambda: queue.renew(claim, settings.lease_ms), lost):
+            if not await self.enrollment._until_lost(lambda: queue.renew(claim, settings.lease_ms), lost):
                 return
             if clone:
                 await self._active_ref(ref.tenant, ref.voice_id, claim.payload)
@@ -323,13 +261,13 @@ class Worker:
             samples = await _blocking(self.engine.synthesize, text, voice)
             generated = time.perf_counter()
         # Inference may cross the playback deadline before the next renewal tick.
-        if not await self._until_lost(lambda: queue.renew(claim, settings.lease_ms), lost):
+        if not await self.enrollment._until_lost(lambda: queue.renew(claim, settings.lease_ms), lost):
             return
         with tempfile.TemporaryDirectory(prefix="tts-") as temp:
             path = Path(temp) / "audio.mp3"
             await self._encode(samples, path, speed=speed, gain=gain, pitch=pitch)
             encoded = time.perf_counter()
-            if not await self._until_lost(lambda: queue.renew(claim, settings.lease_ms), lost):
+            if not await self.enrollment._until_lost(lambda: queue.renew(claim, settings.lease_ms), lost):
                 return
             if clone:
                 await self._active_ref(ref.tenant, ref.voice_id, claim.payload)
@@ -338,7 +276,7 @@ class Worker:
             await _blocking(self.store.put, path, key)
             uploaded = time.perf_counter()
         guard = {"voice_guard": (self.queue.namespace, ref)} if clone else {}
-        if await self._until_lost(lambda: queue.finish(claim, key, settings.cache_ttl_ms, **guard), lost):
+        if await self.enrollment._until_lost(lambda: queue.finish(claim, key, settings.cache_ttl_ms, **guard), lost):
             LOGGER.info(
                 "task_succeeded generation_ms=%.1f encode_ms=%.1f upload_ms=%.1f",
                 (generated - started) * 1_000, (encoded - generated) * 1_000, (uploaded - encoded) * 1_000,
@@ -349,7 +287,7 @@ class Worker:
                     "warm" if cache_hit else "cold", (time.perf_counter() - playback_started) * 1_000,
                 )
         elif clone:
-            await self._until_lost(lambda: queue.fail(claim, False, settings.max_attempts), lost)
+            await self.enrollment._until_lost(lambda: queue.fail(claim, False, settings.max_attempts), lost)
 
     async def _active_ref(
         self, tenant: str, voice_id: str, payload: dict | None,
@@ -418,98 +356,10 @@ class Worker:
                 await _sleep_or_wake(stop, delay)
                 continue
             if claim is not None:
-                await self._process_clone(claim)
+                await self.enrollment.process(claim)
 
-    async def _process_clone(self, claim: CloneClaim) -> None:
-        settings = self.settings
-        lost = asyncio.Event()
-
-        async def renew() -> bool:
-            return await self.registry.renew(claim, settings.clone_lease_ms)
-
-        renewer = asyncio.create_task(self._lease(renew, settings.clone_lease_ms, lost))
-        try:
-            if queued_at := claim.record.get("queued_at_ms"):
-                LOGGER.info("clone_phase phase=queue duration_ms=%d", max(0, claim.server_time_ms - int(queued_at)))
-            committed = await self._enroll_voice(claim, lost, renew)
-            LOGGER.info("clone_result status=%s", "ready" if committed else "fenced")
-        except (EnrollmentError, UploadError, EngineUnavailable, S3ConnectionError, HTTPClientError,
-                OSError, ValueError, KeyError) as error:
-            if isinstance(error, EnrollmentError):
-                code, retry = error.code, error.retry
-            elif isinstance(error, UploadError):
-                code, retry = "profile_upload_failed", error.retry
-            elif isinstance(error, EngineUnavailable):
-                code, retry = "enrollment_model_unavailable", True
-            elif isinstance(error, (S3ConnectionError, HTTPClientError, OSError)):
-                code, retry = "enrollment_io_failed", True
-            else:
-                code, retry = "profile_invalid", False
-            saved = await self._until_lost(
-                lambda: self.registry.fail(claim, code, retry, settings.clone_max_attempts), lost,
-            )
-            outcome = "retry" if retry and int(claim.record["attempt"]) < settings.clone_max_attempts else "failed"
-            LOGGER.warning("clone_result status=%s code=%s", outcome if saved else "fenced", code)
-            if isinstance(error, EngineUnavailable):
-                raise
-        finally:
-            renewer.cancel()
-            await asyncio.gather(renewer, return_exceptions=True)
-
-    async def _enroll_voice(
-        self, claim: CloneClaim, lost: asyncio.Event, renew: Callable[[], Awaitable[bool]],
-    ) -> bool:
-        settings = self.settings
-        record = claim.record
-        if not await self._until_lost(renew, lost):
-            return False
-        with tempfile.TemporaryDirectory(prefix="tts-enrollment-") as temp:
-            reference = Path(temp) / "reference"
-            wav = Path(temp) / "reference.wav"
-            with _clone_phase("download"):
-                await _blocking(self.store.get_reference, record, reference, settings.voice_upload_max_bytes)
-            if lost.is_set():
-                return False
-            with _clone_phase("decode"):
-                await _blocking(
-                    normalize_reference, reference, wav, record["content_type"],
-                    max_seconds=settings.voice_reference_max_seconds, timeout_ms=settings.voice_reference_timeout_ms,
-                )
-            async with self._engine_lock:
-                if not await self._until_lost(renew, lost):
-                    return False
-                with _clone_phase("enroll"):
-                    profile = await _blocking(self.engine.enroll_reference, wav, record["denoise"] == "1")
-        blob = serialize_profile(profile)
-        checksum = hashlib.sha256(blob).hexdigest()
-        manifest = profile_manifest(settings, record, checksum)
-        prefix = attempt_prefix(record["reference_key"], int(record["revision"]), claim.token)
-        profile_key, manifest_key = f"{prefix}/profile.npz", f"{prefix}/manifest.json"
-        if not await self._until_lost(renew, lost):
-            return False
-        with _clone_phase("upload"):
-            await _blocking(self.store.put_private, profile_key, blob, "application/octet-stream")
-            if not await self._until_lost(renew, lost):
-                return False
-            await _blocking(self.store.put_private, manifest_key, manifest, "application/json")
-        with _clone_phase("commit"):
-            return await self._until_lost(
-                lambda: self.registry.finish(claim, profile_key, checksum, manifest_key), lost,
-            )
-
-    async def _cleanup(self, stop: asyncio.Event) -> None:
-        while not stop.is_set():
-            try:
-                await self.registry.sweep()
-                for cleanup in await self.registry.cleanup_due():
-                    if stop.is_set():
-                        break
-                    try:
-                        await _blocking(self.store.delete_private, cleanup.key, cleanup.all_versions)
-                    except (ClientError, S3ConnectionError, HTTPClientError, ValueError) as error:
-                        LOGGER.warning("voice_cleanup_failed kind=%s", type(error).__name__)
-                    else:
-                        await self.registry.finish_cleanup(cleanup)
-            except REDIS_ERRORS:
-                LOGGER.warning("voice_cleanup_redis_unavailable")
-            await _sleep_or_wake(stop, self.settings.heartbeat_ms / 1_000)
+    async def _infer_reference(self, wav, denoise, renew, lost):
+        async with self._engine_lock:
+            if not lost.is_set() and await renew():
+                return await _blocking(self.engine.enroll_reference, wav, denoise)
+        return None

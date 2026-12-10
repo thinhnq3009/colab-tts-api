@@ -158,7 +158,9 @@ def create_app(
     app = FastAPI(
         title="Distributed TTS Dispatcher",
         version="1.0.0",
-        description="Synchronous HTTP playback backed by Redis and direct S3 media download.",
+        description="Batch OCR, STT, TTS and voice enrollment with direct S3 uploads and downloads."
+                    if settings.universal_video_enabled else
+                    "Synchronous HTTP playback backed by Redis and direct S3 media download.",
         lifespan=lifespan,
     )
     if settings.universal_video_enabled:
@@ -210,6 +212,9 @@ def create_app(
                             headers={"Cache-Control": "no-store", "Vary": "Authorization"})
 
     app.include_router(voice_routes(settings, voice_auth))
+    if settings.universal_video_enabled:
+        app.add_api_route("/v1/voices", list_voices, methods=["GET"], summary="List available TTS voices")
+        app.include_router(voice_routes(settings, voice_auth, prefix="/v1/voices"))
 
     @app.get("/health/ready", responses={503: {"description": "Redis unavailable."}})
     async def ready(request: Request):

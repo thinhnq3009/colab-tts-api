@@ -8,18 +8,20 @@ from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 from redis.exceptions import RedisError
+from worker.model import EngineUnavailable
 from worker.storage import UploadError
 
 from .lifecycle import ModelError, State
 from .pipeline import LeaseLost, YIELD
-from .queue import CPU, NAMESPACE, encode
+from .queue import CPU, NAMESPACE, Candidate, encode
 from .storage import IntegrityError
 
 LOG = logging.getLogger(__name__)
+ENROLLMENT_ID = "voice-enrollment"
 
 
 class Supervisor:
-    def __init__(self, queue, scheduler, pipeline, *, lease_ms=45000, heartbeat_ms=5000, drain=30):
+    def __init__(self, queue, scheduler, pipeline, *, enrollment=None, lease_ms=45000, heartbeat_ms=5000, drain=30):
         if not 0 < heartbeat_ms * 2 < lease_ms:
             raise ValueError("Heartbeat must be less than half the lease")
         self.queue, self.scheduler, self.pipeline = queue, scheduler, pipeline
@@ -30,13 +32,23 @@ class Supervisor:
         self.metrics = Counter()
         self.samples = Counter()
         self.started = time.monotonic()
+        self.enrollment = enrollment
+        self.prefer_enrollment = False
+        self.enrollment_probe_at = 0
+        self.enrollment_ready_at = None
 
     async def heartbeat(self):
         stats = self.scheduler.resources
         kinds = (*CPU, *self.scheduler.models)
         warm = [kind for kind, model in self.scheduler.models.items()
                 if model.state in {State.READY, State.IDLE, State.RUNNING}]
-        data = {"mode": self.scheduler.mode, "configured": kinds, "warm": warm,
+        configured = (*kinds, "voice_clone") if self.enrollment else kinds
+        loading = [kind for kind, model in self.scheduler.models.items() if model.state == State.LOADING]
+        if self.enrollment and "tts" in warm:
+            warm.append("voice_clone")
+        if self.enrollment and "tts" in loading:
+            loading.append("voice_clone")
+        data = {"mode": self.scheduler.mode, "configured": configured, "warm": warm, "loading": loading,
                 "resources": vars(stats) if stats else {}, "counters": dict(self.metrics),
                 "model_seconds": dict(self.samples), "uptime_seconds": time.monotonic() - self.started}
         data["model_loading_seconds"] = {kind: model.loading_seconds for kind, model in self.scheduler.models.items()}
@@ -56,6 +68,33 @@ class Supervisor:
             data["queue"][kind] = {"ready": count, "oldest_ms": max(0, now-oldest[0][1]) if oldest else 0}
         await self.queue.run("advertise", self.owner, int(self.interval * 3000), encode(data))
         LOG.info("worker_metrics %s", encode(data))
+
+    async def enrollment_candidates(self, candidates, now):
+        if not self.enrollment or "tts" in self.busy:
+            return candidates
+        tts_ready = any(item.kind == "tts" for item in candidates)
+        if tts_ready and not self.prefer_enrollment:
+            return candidates
+        if now >= self.enrollment_probe_at:
+            self.enrollment_probe_at = now + 1
+            if not await self.enrollment.registry.has_ready(
+                self.scheduler.models["tts"].revision, self.enrollment.settings.clone_lease_ms,
+            ):
+                self.enrollment_ready_at = None
+            elif self.enrollment_ready_at is None:
+                self.enrollment_ready_at = time.time() * 1000
+        if self.enrollment_ready_at is not None:
+            candidate = Candidate(ENROLLMENT_ID, "tts", self.enrollment_ready_at)
+            return [*(item for item in candidates if item.kind != "tts"), candidate]
+        return candidates
+
+    async def execute_enrollment(self, claim):
+        try:
+            await self.enrollment.process(claim)
+        except EngineUnavailable as error:
+            if isinstance(error.__cause__, ModelError) and str(error.__cause__) == "cuda_oom":
+                self.scheduler.oom("tts")
+            self.metrics["voice_clone_engine_error"] += 1
 
     async def renew(self, claim):
         while True:
@@ -152,6 +191,7 @@ class Supervisor:
 
     async def run(self, stop):
         heartbeat_at = 0
+        cleanup = None
         try:
             while not stop.is_set():
                 for kind, task in list(self.busy.items()):
@@ -169,11 +209,27 @@ class Supervisor:
                         heartbeat_at = now + self.interval
                         await self.scheduler.refresh()
                         await self.heartbeat()
+                        if self.enrollment and cleanup is None:
+                            cleanup = asyncio.create_task(self.enrollment.cleanup(stop))
                     candidates = await self.queue.ready((*CPU, *self.scheduler.models))
+                    candidates = await self.enrollment_candidates(candidates, now)
                     for item in self.scheduler.select(candidates, self.busy):
                         if await self.scheduler.reserve(item.kind, self.busy):
+                            if item.job_id == ENROLLMENT_ID:
+                                settings = self.enrollment.settings
+                                claim = await self.enrollment.registry.claim(
+                                    self.owner, self.scheduler.models["tts"].revision,
+                                    settings.clone_lease_ms, settings.clone_max_attempts, block_ms=None,
+                                )
+                                self.prefer_enrollment = False
+                                self.enrollment_ready_at = None
+                                if claim:
+                                    self.busy["tts"] = asyncio.create_task(self.execute_enrollment(claim))
+                                continue
                             claim = await self.queue.claim(item, self.owner, self.lease_ms)
                             if claim:
+                                if item.kind == "tts":
+                                    self.prefer_enrollment = True
                                 if item.kind in self.scheduler.models:
                                     active = {kind for kind, task in self.busy.items()
                                               if kind in self.scheduler.models and not task.done()}
@@ -193,6 +249,9 @@ class Supervisor:
                 except TimeoutError:
                     pass
         finally:
+            if cleanup is not None:
+                cleanup.cancel()
+                await asyncio.gather(cleanup, return_exceptions=True)
             if self.busy:
                 async def maintain_lease():
                     while await self.queue.runtime(self.owner, self.lease_ms):

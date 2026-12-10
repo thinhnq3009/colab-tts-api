@@ -1,6 +1,6 @@
 # Universal AI Worker
 
-The video API and worker are opt-in. The existing playback endpoint and voice enrollment continue through their existing dispatcher and worker routes. The new notebook is [Universal_AI_Worker.ipynb](../notebooks/Universal_AI_Worker.ipynb).
+Use [Universal_AI_Worker.ipynb](../notebooks/Universal_AI_Worker.ipynb) in Batch mode for OCR, STT, TTS and voice enrollment on one T4.
 
 ## Staging setup
 
@@ -12,17 +12,32 @@ The video API and worker are opt-in. The existing playback endpoint and voice en
 
 ## Video API
 
-The worker handles standalone OCR, STT and TTS in batch mode. Legacy `GET /api/tts` continues to provide synchronous playback when a live playback worker is available. Use the asynchronous `POST /v1/tts` when Colab is running batch mode.
+Use the asynchronous `POST /v1/tts` for batch playback. Poll the job and download the MP3 when the job succeeds. The legacy `GET /api/tts` uses the live playback queue.
 
 | Method and path | Request |
 | --- | --- |
+| `GET /v1/health/ready` | Read the latest batch heartbeat and the readiness of OCR, STT, TTS and voice enrollment. A configured model can be cold before the first job. |
 | `POST /v1/uploads` | Get a checksum-bound S3 PUT URL for an image, audio file or video. |
 | `POST /v1/ocr` | Submit uploaded PNG/JPEG or video. `roi` defaults to the full image. |
 | `POST /v1/stt` | Submit uploaded audio or video. Set `source_language` if known. |
 | `POST /v1/tts` | Submit `text` of up to 1,500 characters and an optional preset or existing cloned `voice`. The result is MP3. |
 | `GET /v1/jobs/{id}` | Get job status and a signed JSON or MP3 download. Append `/cancel` or `/retry` for the respective POST. |
+| `GET /v1/voices` | List presets and the authenticated tenant's ready clones. |
+| `POST /v1/voices/clone` | Create a voice record and get a private S3 upload form. Send a voice admin bearer and `Idempotency-Key` with the name, MIME type, byte size, SHA-256, denoise preference and consent confirmation. |
+| `POST /v1/voices/{voice_id}/complete` | Verify the uploaded reference and queue enrollment. |
+| `GET /v1/voices/{voice_id}` | Poll enrollment. When the voice is `ready`, pass its ID as `voice` in `POST /v1/tts`. |
+| `DELETE /v1/voices/{voice_id}` | Tombstone the voice and schedule deletion of its reference and profile artifacts. |
 
 Use a tenant bearer token and send `Idempotency-Key` with job submissions. The `/v1/video/*` paths below remain available for video dubbing and hybrid processing.
+
+### Batch voice enrollment rollout
+
+1. Keep the dispatcher voice registry configured with `TTS_VOICE_CLONE_ENABLED=true` and a separate voice admin bearer. Keep its voice S3 configuration and namespace aligned with the batch worker. Existing ready profiles stay in that registry.
+2. On existing staging, generate private ACL and environment candidates with `deploy/prepare_staging_video_redis.py --upgrade-voice-clone --output /path/to/private-candidate-dir`. Validate the ACL with Redis 8 before installing and reloading it. On new staging, initialize with both `--enable-universal-video` and `--enable-batch-enrollment`.
+3. Generate the additional batch worker IAM policy with `deploy/batch_voice_storage_policy.py --bucket BUCKET --voice-prefix PREFIX`. Merge it with the existing batch worker permissions and issue a fresh session. Export `UAI_ENABLE_VOICE_CLONE=1` and the exact `TTS_VOICE_STORAGE_PREFIX` in that session. The worker uses the same CUDA model for TTS and voice enrollment.
+4. Deploy the dispatcher and proxy configuration on staging. Start one Colab with all three engines enabled and verify four available capabilities at `/v1/health/ready`. Run OCR, STT, preset TTS, enrollment with a consented sample, and TTS with the resulting voice. Verify the signed downloads before updating the main domain. Use the [Postman collection](../deploy/Universal_AI_Batch.postman_collection.json) for the API calls.
+
+The voice upload form is a separate multipart POST to the returned S3 URL. Include every returned form field, then the reference audio as `file`. Keep the voice admin bearer on the dispatcher calls.
 
 Video OCR and hybrid jobs also return `text_regions` from `GET /v1/jobs/{id}`. Download this signed JSON to get the display-frame dimensions, millisecond intervals, polygons and pixel rectangles for creating masks. The origin is the top-left of the displayed video with rotation applied. Boxes are recorded at 5 FPS and mapped back from the cropped OCR image. Jobs processed before coordinate export was added need a new submission to generate the file.
 

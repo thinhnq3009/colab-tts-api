@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import boto3
 import httpx
@@ -17,6 +18,8 @@ from conftest import free_port, local_redis
 from deploy.init_runtime import redis_acl
 from dispatcher.app import create_app
 from dispatcher.config import Settings
+from shared.voice_registry import VoiceRegistry
+from shared.voices import attempt_prefix
 from universal.config import gate_pair, model_peaks, revisions
 from universal.lifecycle import Model, ModelError, State
 from universal.media import MediaCache, probe, video_ocr_geometry
@@ -29,6 +32,7 @@ from universal.voice import Voices
 from worker.config import WorkerSettings
 from worker.profile_cache import profile_manifest, serialize_profile
 from worker.storage import S3Store
+from worker.voice_enrollment import VoiceEnrollment
 
 pytestmark = pytest.mark.asyncio
 TENANT = "test-tenant"
@@ -506,3 +510,103 @@ async def test_opt_in_acl_scopes_video_worker_and_legacy_worker(redis_url):
                     assert await worker.commit(await begin(worker, jid, kind), {"key": kind})
                 assert (await queue.status(jid, TENANT))[0]["state"] == "SUCCEEDED"
                 await worker.release("test")
+
+
+async def test_batch_enrollment_acl_recovers_and_fences_claims(redis_url):
+    from urllib.parse import urlsplit
+
+    endpoint = urlsplit(redis_url)
+    namespace = "batch-enrollment-test"
+    rules = redis_acl(namespace, "d-pass", "w-pass", "h-pass", "v-pass", enable_batch_enrollment=True)
+    rule = next(line for line in rules.splitlines() if line.startswith("user video-worker "))
+    permissions, selector = rule.split(" (", 1)
+    async with Redis.from_url(redis_url, decode_responses=True) as admin, Redis(
+        host=endpoint.hostname, port=endpoint.port, username="video-worker", password="v-pass",
+        decode_responses=True,
+    ) as video:
+        await admin.execute_command("ACL", "SETUSER", "video-worker", "reset",
+                                    *permissions.split()[2:], "(" + selector)
+        creator, registry = VoiceRegistry(admin, namespace), VoiceRegistry(video, namespace)
+        compat = revisions(Settings().voice_compatibility)["tts"]
+        await registry.setup(compat)
+        assert not await registry.has_ready(compat, 1_000)
+        for key in (f"{namespace}:playback", "other:voices:private"):
+            with pytest.raises(NoPermissionError):
+                await video.hset(key, "status", "deleted")
+        reference = f"voices/{TENANT}/{VOICE_ID}/upload/{'1'*32}/reference"
+        state, _, _ = await creator.create(TENANT, VOICE_ID, "idem", "digest",
+                                          {"compatibility": compat, "reference_key": reference},
+                                          60_000, 8, 60_000, 8)
+        assert state == "created"
+        assert (await creator.complete(TENANT, VOICE_ID, "version", "etag", 60_000, 8, 8))[0] == "queued"
+        assert await registry.has_ready(compat, 1_000)
+        old = await registry.claim("first", compat, 1_000, 3, block_ms=None)
+        assert old
+        await asyncio.sleep(1.1)
+        assert await registry.has_ready(compat, 1_000)
+        current = await registry.claim("next", compat, 1_000, 3, block_ms=None)
+        assert current and current.token != old.token
+        assert await registry.renew(current, 10_000)
+        assert not await registry.renew(old, 10_000)
+        prefix = attempt_prefix(reference, 1, current.token)
+        assert await registry.finish(current, prefix + "/profile.npz", "a"*64, prefix + "/manifest.json")
+        assert (await creator.get(TENANT, VOICE_ID))["status"] == "ready"
+        assert not await registry.has_ready(compat, 1_000)
+
+
+async def test_batch_supervisor_shares_tts_lane_with_enrollment(redis_url, tmp_path, monkeypatch):
+    settings = WorkerSettings(redis_url=redis_url, bucket="universal-test", region="us-east-1")
+    revision = revisions(Settings().voice_compatibility)["tts"]
+    reference = f"voices/{TENANT}/{VOICE_ID}/upload/{'1'*32}/reference"
+    completed = []
+    stored = {}
+
+    async def infer(wav, denoise, renew, lost):
+        assert await renew() and wav.read_bytes() == b"test reference"
+        completed.append("voice_clone")
+        return {"speaker_emb": np.ones(192, dtype=np.float32), "codes": np.zeros((1, 16), dtype=np.int64)}
+
+    async def synthesize(claim, model, batch):
+        completed.append("tts")
+        return {"key": f"result/{claim.job['id']}.mp3"}
+
+    store = SimpleNamespace(
+        get_reference=lambda record, path, limit: path.write_bytes(b"test reference"),
+        put_private=lambda key, blob, content_type: stored.update({key: blob}),
+    )
+    monkeypatch.setattr("worker.voice_enrollment.normalize_reference",
+                        lambda src, dst, *args, **kwargs: shutil.copyfile(src, dst))
+    monkeypatch.setattr("universal.scheduler.sample", lambda _: SimpleNamespace(
+        used=0, total=15000, free=15000, ram_free=10**9, disk_free=10**9,
+    ))
+    async with Redis.from_url(redis_url, decode_responses=True) as redis:
+        registry = VoiceRegistry(redis, settings.namespace)
+        await registry.setup(revision)
+        created, _, _ = await registry.create(
+            TENANT, VOICE_ID, "enroll", "hash", {"compatibility": revision, "reference_key": reference,
+                                                "sha256": "a"*64, "denoise": "0", "content_type": "audio/wav"},
+            60_000, 8, 60_000, 8,
+        )
+        assert created == "created"
+        assert (await registry.complete(TENANT, VOICE_ID, "version", "etag", 60_000, 8, 8))[0] == "queued"
+        queue = Queue(redis)
+        state, job = await queue.submit(TENANT, "preset-first", spec("tts", "audio"))
+        assert state == "created"
+        model = Model("tts", revision)
+        scheduler = Scheduler("phase", {"tts": model}, BatchController({"tts": 1}, False),
+                              {"tts": 256}, (), tmp_path, minimum_disk=0, minimum_ram=0)
+        supervisor = Supervisor(queue, scheduler, SimpleNamespace(execute=synthesize), heartbeat_ms=100,
+                                enrollment=VoiceEnrollment(settings, registry, store, infer))
+        stop = asyncio.Event()
+        runner = asyncio.create_task(supervisor.run(stop))
+        try:
+            async with asyncio.timeout(10):
+                while (await registry.get(TENANT, VOICE_ID))["status"] != "ready":
+                    await asyncio.sleep(0.1)
+            record = await registry.get(TENANT, VOICE_ID)
+            assert record["profile_key"] in stored and record["manifest_key"] in stored
+            assert (await queue.status(job, TENANT))[0]["state"] == "SUCCEEDED"
+            assert completed == ["tts", "voice_clone"]
+        finally:
+            stop.set()
+            await asyncio.wait_for(runner, 5)

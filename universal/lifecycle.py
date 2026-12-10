@@ -80,12 +80,12 @@ class Model:
             await self.close()
             raise
 
-    async def run(self, request):
+    async def run(self, request, *, timeout=None):
         await self.load()
         self.state = State.RUNNING
         started = time.monotonic()
         try:
-            async with asyncio.timeout(self.inference_timeout):
+            async with asyncio.timeout(self.inference_timeout if timeout is None else timeout):
                 self.process.stdin.write((encode(request) + "\n").encode())
                 await self.process.stdin.drain()
                 result = (await self.receive())["result"]

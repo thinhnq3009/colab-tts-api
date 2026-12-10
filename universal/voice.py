@@ -1,8 +1,23 @@
 from shared.voices import VoiceRef
+from worker.model import EngineUnavailable
 from worker.profile_cache import (MANIFEST_MAX_BYTES, PROFILE_MAX_BYTES, ProfileCache,
-                                  profile_manifest, serialize_profile, verify_profile)
+                                  deserialize_profile, profile_manifest, serialize_profile, verify_profile)
 
+from .lifecycle import ModelError
 from .media import blocking
+
+
+async def enroll_with_model(model, timeout, reference, denoise, renew, lost):
+    try:
+        await model.load()
+        if lost.is_set() or not await renew():
+            return None
+        destination = reference.with_name("profile.npz")
+        await model.run({"enroll": {"reference": str(reference), "denoise": denoise,
+                                    "destination": str(destination)}}, timeout=timeout)
+    except (ModelError, TimeoutError) as error:
+        raise EngineUnavailable("Enrollment engine unavailable") from error
+    return await blocking(lambda: deserialize_profile(destination.read_bytes()))
 
 
 class Voices:
