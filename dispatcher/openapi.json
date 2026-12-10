@@ -1,13 +1,16 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Distributed TTS Dispatcher",
-    "description": "Synchronous HTTP playback backed by Redis and direct S3 media download.",
+    "title": "Universal AI Worker API",
+    "description": "Batch API cho OCR, STT, TTS và tạo giọng clone.\n\n1. **Kiểm tra Colab** bằng `GET /v1/health/ready`. Engine `cold` sẽ nạp model khi nhận việc.\n2. Bấm **Authorize** và nhập token tenant vào **HTTPBearer**. Nhập token admin cùng tenant vào **VoiceAdmin**\n   nếu cần tạo, kiểm tra hoặc xóa giọng clone. Dán giá trị token, Swagger sẽ thêm tiền tố `Bearer`.\n3. **TTS** dùng `POST /v1/tts`. **OCR/STT** gọi `POST /v1/uploads`, tải file gốc lên URL S3\n   rồi gửi metadata đó vào `POST /v1/ocr` hoặc `POST /v1/stt`.\n4. **Clone giọng** gọi `POST /v1/voices/clone`, upload mẫu qua form S3 rồi gọi `/complete`.\n   Khi giọng hiện `ready`, dùng ID đó trong trường `voice` của TTS.\n5. Gửi một `Idempotency-Key` mới cho mỗi nội dung mới. Với job xử lý, lấy `id` từ phản hồi\n   `202` và gọi `GET /v1/jobs/{job_id}` đến khi nhận được kết quả.\n\nDùng curl hoặc Postman cho bước upload trực tiếp lên S3. Các request còn lại có thể chạy trong Swagger\nqua **Try it out**. Kết quả job có URL tải ký sẵn trong trường `download`.\n",
     "version": "1.0.0"
   },
   "paths": {
     "/health/live": {
       "get": {
+        "tags": [
+          "Health"
+        ],
         "summary": "Live",
         "operationId": "live_health_live_get",
         "responses": {
@@ -24,6 +27,9 @@
     },
     "/api/tts/voices": {
       "get": {
+        "tags": [
+          "Legacy playback"
+        ],
         "summary": "List enabled voice slugs for playback",
         "operationId": "list_voices_api_tts_voices_get",
         "responses": {
@@ -46,9 +52,10 @@
     "/api/tts/voices/clone": {
       "post": {
         "tags": [
-          "Voice cloning"
+          "Legacy playback"
         ],
         "summary": "Create or replay a voice upload request",
+        "description": "Use the VoiceAdmin token. Submit metadata for a WAV or MP3 reference within the configured duration limit (at most 30 seconds). If `upload` is returned, POST to its S3 URL as multipart/form-data with all returned fields followed by the binary `file` field. Keep the API bearer on dispatcher requests. Then call the voice's `/complete` endpoint.",
         "operationId": "initiate_api_tts_voices_clone_post",
         "security": [
           {
@@ -118,14 +125,17 @@
                     "type": "string"
                   },
                   "content_type": {
+                    "description": "audio/wav or audio/mpeg.",
                     "title": "Content Type",
                     "type": "string"
                   },
                   "size_bytes": {
+                    "description": "Exact file size in bytes, up to the configured limit of at most 10 MiB.",
                     "title": "Size Bytes",
                     "type": "integer"
                   },
                   "sha256": {
+                    "description": "Lowercase hexadecimal SHA-256 of the reference file.",
                     "title": "Sha256",
                     "type": "string"
                   },
@@ -135,6 +145,7 @@
                     "type": "boolean"
                   },
                   "consent_confirmed": {
+                    "description": "Set true when you have permission to clone this voice.",
                     "title": "Consent Confirmed",
                     "type": "boolean"
                   }
@@ -148,6 +159,19 @@
                 ],
                 "title": "InitMetadata",
                 "type": "object"
+              },
+              "examples": {
+                "wav": {
+                  "summary": "Example only. Replace the checksum and size with your file's values.",
+                  "value": {
+                    "name": "Giọng mẫu",
+                    "content_type": "audio/wav",
+                    "size_bytes": 192044,
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "denoise": true,
+                    "consent_confirmed": false
+                  }
+                }
               }
             }
           }
@@ -157,9 +181,10 @@
     "/api/tts/voices/{voice_id}/complete": {
       "post": {
         "tags": [
-          "Voice cloning"
+          "Legacy playback"
         ],
         "summary": "Verify the uploaded reference and queue enrollment",
+        "description": "Call after the S3 form upload succeeds. Poll the voice status using the same admin token.",
         "operationId": "complete_api_tts_voices__voice_id__complete_post",
         "security": [
           {
@@ -222,9 +247,10 @@
     "/api/tts/voices/{voice_id}": {
       "get": {
         "tags": [
-          "Voice cloning"
+          "Legacy playback"
         ],
         "summary": "Read voice enrollment status",
+        "description": "When status is `ready`, pass `id` as `voice` to `POST /v1/tts`. If enrollment fails, inspect `error_code`.",
         "operationId": "status_api_tts_voices__voice_id__get",
         "security": [
           {
@@ -279,7 +305,7 @@
       },
       "delete": {
         "tags": [
-          "Voice cloning"
+          "Legacy playback"
         ],
         "summary": "Tombstone a voice and schedule artifact cleanup",
         "operationId": "remove_api_tts_voices__voice_id__delete",
@@ -330,6 +356,9 @@
     },
     "/health/ready": {
       "get": {
+        "tags": [
+          "Legacy playback"
+        ],
         "summary": "Ready",
         "operationId": "ready_health_ready_get",
         "responses": {
@@ -349,13 +378,15 @@
     },
     "/api/tts": {
       "get": {
+        "tags": [
+          "Legacy playback"
+        ],
         "summary": "Wait for speech and redirect to a private S3 object",
         "operationId": "playback_api_tts_get",
         "security": [
           {
             "HTTPBearer": []
-          },
-          {}
+          }
         ],
         "responses": {
           "302": {
@@ -464,9 +495,10 @@
     "/v1/health/ready": {
       "get": {
         "tags": [
-          "universal-ai"
+          "Health"
         ],
-        "summary": "Batch Ready",
+        "summary": "Check batch worker capabilities",
+        "description": "Check OCR, STT, TTS and voice cloning. Configured engines accept jobs while cold or loading.",
         "operationId": "batch_ready_v1_health_ready_get",
         "responses": {
           "200": {
@@ -495,15 +527,34 @@
     "/v1/uploads": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Batch processing"
         ],
-        "summary": "Upload",
+        "summary": "Create a media upload URL",
+        "description": "Send file metadata here. Then PUT the original binary file directly to the returned S3 URL with the returned headers and no API bearer. A 412 from S3 means that digest already exists. Submit the job with the same metadata after upload.",
         "operationId": "upload_v1_uploads_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/Upload"
+              },
+              "examples": {
+                "image": {
+                  "summary": "Example image metadata",
+                  "value": {
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size": 26340,
+                    "content_type": "image/png"
+                  }
+                },
+                "audio": {
+                  "summary": "Example audio metadata",
+                  "value": {
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "size": 82040,
+                    "content_type": "audio/mpeg"
+                  }
+                }
               }
             }
           },
@@ -514,9 +565,20 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/MediaUpload"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "429": {
+            "description": "Upload rate limit reached."
           },
           "422": {
             "description": "Validation Error",
@@ -539,15 +601,33 @@
     "/v1/video/uploads": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Video"
         ],
-        "summary": "Upload",
+        "summary": "Create a video upload URL",
         "operationId": "upload_v1_video_uploads_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/Upload"
+              },
+              "examples": {
+                "image": {
+                  "summary": "Example image metadata",
+                  "value": {
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size": 26340,
+                    "content_type": "image/png"
+                  }
+                },
+                "audio": {
+                  "summary": "Example audio metadata",
+                  "value": {
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "size": 82040,
+                    "content_type": "audio/mpeg"
+                  }
+                }
               }
             }
           },
@@ -558,9 +638,20 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/MediaUpload"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "429": {
+            "description": "Upload rate limit reached."
           },
           "422": {
             "description": "Validation Error",
@@ -583,9 +674,10 @@
     "/v1/ocr": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Batch processing"
         ],
-        "summary": "Submit Ocr",
+        "summary": "Recognize text in an image or video",
+        "description": "Call `POST /v1/uploads` and PUT the file to S3 first. Reuse the same SHA-256, byte size and content type in `media`. Poll `GET /v1/jobs/{job_id}` with the returned `id`.",
         "operationId": "submit_ocr_v1_ocr_post",
         "security": [
           {
@@ -601,8 +693,10 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
+              "description": "Use a unique key per submission. Reuse the same key and body to recover the original job ID.",
               "title": "Idempotency-Key"
-            }
+            },
+            "description": "Use a unique key per submission. Reuse the same key and body to recover the original job ID."
           }
         ],
         "requestBody": {
@@ -611,6 +705,18 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/OCR"
+              },
+              "examples": {
+                "image": {
+                  "summary": "PNG image",
+                  "value": {
+                    "media": {
+                      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "size": 26340,
+                      "content_type": "image/png"
+                    }
+                  }
+                }
               }
             }
           }
@@ -620,9 +726,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceipt"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "409": {
+            "description": "This Idempotency-Key was already used with different input."
+          },
+          "429": {
+            "description": "The queue or upload rate limit is reached."
           },
           "422": {
             "description": "Validation Error",
@@ -640,9 +760,10 @@
     "/v1/stt": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Batch processing"
         ],
-        "summary": "Submit Stt",
+        "summary": "Transcribe audio or video",
+        "description": "Call `POST /v1/uploads` and PUT the file to S3 first. Reuse the same SHA-256, byte size and content type in `media`. Poll `GET /v1/jobs/{job_id}` with the returned `id`.",
         "operationId": "submit_stt_v1_stt_post",
         "security": [
           {
@@ -658,8 +779,10 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
+              "description": "Use a unique key per submission. Reuse the same key and body to recover the original job ID.",
               "title": "Idempotency-Key"
-            }
+            },
+            "description": "Use a unique key per submission. Reuse the same key and body to recover the original job ID."
           }
         ],
         "requestBody": {
@@ -668,6 +791,19 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/Recognition"
+              },
+              "examples": {
+                "audio": {
+                  "summary": "Vietnamese MP3",
+                  "value": {
+                    "media": {
+                      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                      "size": 82040,
+                      "content_type": "audio/mpeg"
+                    },
+                    "source_language": "vi"
+                  }
+                }
               }
             }
           }
@@ -677,9 +813,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceipt"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "409": {
+            "description": "This Idempotency-Key was already used with different input."
+          },
+          "429": {
+            "description": "The queue or upload rate limit is reached."
           },
           "422": {
             "description": "Validation Error",
@@ -697,9 +847,10 @@
     "/v1/tts": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Batch processing"
         ],
-        "summary": "Submit Tts",
+        "summary": "Generate an MP3 with a preset or cloned voice",
+        "description": "Submit text as JSON. List voices using `GET /v1/voices`. Poll `GET /v1/jobs/{job_id}` with the returned ID and open `download` when ready. Replace the placeholder clone ID with one whose status is `ready`.",
         "operationId": "submit_tts_v1_tts_post",
         "security": [
           {
@@ -715,8 +866,10 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
+              "description": "Use a unique key per submission. Reuse the same key and body to recover the original job ID.",
               "title": "Idempotency-Key"
-            }
+            },
+            "description": "Use a unique key per submission. Reuse the same key and body to recover the original job ID."
           }
         ],
         "requestBody": {
@@ -725,6 +878,22 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/Speech"
+              },
+              "examples": {
+                "preset": {
+                  "summary": "Preset Ngọc Huyền",
+                  "value": {
+                    "text": "Xin chào, đây là bài kiểm tra TTS.",
+                    "voice": "ngoc-huyen"
+                  }
+                },
+                "clone": {
+                  "summary": "Ready cloned voice",
+                  "value": {
+                    "text": "Xin chào, đây là giọng đã tạo.",
+                    "voice": "clone-00000000-0000-0000-0000-000000000001"
+                  }
+                }
               }
             }
           }
@@ -734,9 +903,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceipt"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "409": {
+            "description": "This Idempotency-Key was already used with different input."
+          },
+          "429": {
+            "description": "The queue or upload rate limit is reached."
           },
           "422": {
             "description": "Validation Error",
@@ -754,9 +937,10 @@
     "/v1/video/jobs": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Video"
         ],
-        "summary": "Submit",
+        "summary": "Submit a video processing job",
+        "description": "Call `POST /v1/uploads` and PUT the file to S3 first. Reuse the same SHA-256, byte size and content type in `media`. Poll `GET /v1/jobs/{job_id}` with the returned `id`.",
         "operationId": "submit_v1_video_jobs_post",
         "security": [
           {
@@ -772,8 +956,10 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
+              "description": "Use a unique key per submission. Reuse the same key and body to recover the original job ID.",
               "title": "Idempotency-Key"
-            }
+            },
+            "description": "Use a unique key per submission. Reuse the same key and body to recover the original job ID."
           }
         ],
         "requestBody": {
@@ -791,9 +977,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceipt"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "409": {
+            "description": "This Idempotency-Key was already used with different input."
+          },
+          "429": {
+            "description": "The queue or upload rate limit is reached."
           },
           "422": {
             "description": "Validation Error",
@@ -811,9 +1011,10 @@
     "/v1/jobs/{job_id}": {
       "get": {
         "tags": [
-          "universal-ai"
+          "Batch processing"
         ],
-        "summary": "Status",
+        "summary": "Read job progress and signed results",
+        "description": "Poll until `SUCCEEDED`, `FAILED`, or `CANCELLED`. Open `download` for MP3, JSON or video. When present, `text_regions` contains OCR timestamps and coordinates. Request job status again for a fresh signed URL if the previous URL expires.",
         "operationId": "status_v1_jobs__job_id__get",
         "security": [
           {
@@ -837,9 +1038,20 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobStatus"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "404": {
+            "description": "Job does not exist or belongs to another tenant."
           },
           "422": {
             "description": "Validation Error",
@@ -857,9 +1069,9 @@
     "/v1/video/jobs/{job_id}": {
       "get": {
         "tags": [
-          "universal-ai"
+          "Video"
         ],
-        "summary": "Status",
+        "summary": "Read video job progress",
         "operationId": "status_v1_video_jobs__job_id__get",
         "security": [
           {
@@ -883,9 +1095,20 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobStatus"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "404": {
+            "description": "Job does not exist or belongs to another tenant."
           },
           "422": {
             "description": "Validation Error",
@@ -903,9 +1126,9 @@
     "/v1/video/jobs/{job_id}/retry": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Video"
         ],
-        "summary": "Transition",
+        "summary": "Retry a failed video job",
         "operationId": "transition_v1_video_jobs__job_id__retry_post",
         "security": [
           {
@@ -929,9 +1152,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceipt"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "404": {
+            "description": "Job does not exist or belongs to another tenant."
+          },
+          "409": {
+            "description": "Job cannot make this transition."
           },
           "422": {
             "description": "Validation Error",
@@ -949,9 +1186,9 @@
     "/v1/video/jobs/{job_id}/cancel": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Video"
         ],
-        "summary": "Transition",
+        "summary": "Cancel a video job",
         "operationId": "transition_v1_video_jobs__job_id__cancel_post",
         "security": [
           {
@@ -975,9 +1212,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceipt"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "404": {
+            "description": "Job does not exist or belongs to another tenant."
+          },
+          "409": {
+            "description": "Job cannot make this transition."
           },
           "422": {
             "description": "Validation Error",
@@ -995,9 +1246,9 @@
     "/v1/jobs/{job_id}/retry": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Batch processing"
         ],
-        "summary": "Transition",
+        "summary": "Retry a failed batch job",
         "operationId": "transition_v1_jobs__job_id__retry_post",
         "security": [
           {
@@ -1021,9 +1272,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceipt"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "404": {
+            "description": "Job does not exist or belongs to another tenant."
+          },
+          "409": {
+            "description": "Job cannot make this transition."
           },
           "422": {
             "description": "Validation Error",
@@ -1041,9 +1306,9 @@
     "/v1/jobs/{job_id}/cancel": {
       "post": {
         "tags": [
-          "universal-ai"
+          "Batch processing"
         ],
-        "summary": "Transition",
+        "summary": "Cancel a batch job",
         "operationId": "transition_v1_jobs__job_id__cancel_post",
         "security": [
           {
@@ -1067,9 +1332,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/JobReceipt"
+                }
               }
             }
+          },
+          "401": {
+            "description": "Tenant bearer is missing or invalid."
+          },
+          "503": {
+            "description": "Redis, S3, or a required engine revision is unavailable."
+          },
+          "404": {
+            "description": "Job does not exist or belongs to another tenant."
+          },
+          "409": {
+            "description": "Job cannot make this transition."
           },
           "422": {
             "description": "Validation Error",
@@ -1086,7 +1365,11 @@
     },
     "/v1/voices": {
       "get": {
-        "summary": "List available TTS voices",
+        "tags": [
+          "Voice cloning"
+        ],
+        "summary": "List presets and ready cloned voices",
+        "description": "Use the tenant bearer to include ready clones from that tenant. Use a voice's slug in the `voice` field of `POST /v1/tts`.",
         "operationId": "list_voices_v1_voices_get",
         "responses": {
           "200": {
@@ -1111,6 +1394,7 @@
           "Voice cloning"
         ],
         "summary": "Create or replay a voice upload request",
+        "description": "Use the VoiceAdmin token. Submit metadata for a WAV or MP3 reference within the configured duration limit (at most 30 seconds). If `upload` is returned, POST to its S3 URL as multipart/form-data with all returned fields followed by the binary `file` field. Keep the API bearer on dispatcher requests. Then call the voice's `/complete` endpoint.",
         "operationId": "initiate_v1_voices_clone_post",
         "security": [
           {
@@ -1180,14 +1464,17 @@
                     "type": "string"
                   },
                   "content_type": {
+                    "description": "audio/wav or audio/mpeg.",
                     "title": "Content Type",
                     "type": "string"
                   },
                   "size_bytes": {
+                    "description": "Exact file size in bytes, up to the configured limit of at most 10 MiB.",
                     "title": "Size Bytes",
                     "type": "integer"
                   },
                   "sha256": {
+                    "description": "Lowercase hexadecimal SHA-256 of the reference file.",
                     "title": "Sha256",
                     "type": "string"
                   },
@@ -1197,6 +1484,7 @@
                     "type": "boolean"
                   },
                   "consent_confirmed": {
+                    "description": "Set true when you have permission to clone this voice.",
                     "title": "Consent Confirmed",
                     "type": "boolean"
                   }
@@ -1210,6 +1498,19 @@
                 ],
                 "title": "InitMetadata",
                 "type": "object"
+              },
+              "examples": {
+                "wav": {
+                  "summary": "Example only. Replace the checksum and size with your file's values.",
+                  "value": {
+                    "name": "Giọng mẫu",
+                    "content_type": "audio/wav",
+                    "size_bytes": 192044,
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "denoise": true,
+                    "consent_confirmed": false
+                  }
+                }
               }
             }
           }
@@ -1222,6 +1523,7 @@
           "Voice cloning"
         ],
         "summary": "Verify the uploaded reference and queue enrollment",
+        "description": "Call after the S3 form upload succeeds. Poll the voice status using the same admin token.",
         "operationId": "complete_v1_voices__voice_id__complete_post",
         "security": [
           {
@@ -1287,6 +1589,7 @@
           "Voice cloning"
         ],
         "summary": "Read voice enrollment status",
+        "description": "When status is `ready`, pass `id` as `voice` to `POST /v1/tts`. If enrollment fails, inspect `error_code`.",
         "operationId": "status_v1_voices__voice_id__get",
         "security": [
           {
@@ -1393,6 +1696,63 @@
   },
   "components": {
     "schemas": {
+      "BatchReadiness": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "degraded",
+              "worker_offline",
+              "queue_unavailable"
+            ],
+            "title": "Status"
+          },
+          "workers_available": {
+            "type": "boolean",
+            "title": "Workers Available"
+          },
+          "capabilities": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Capability"
+            },
+            "type": "object",
+            "title": "Capabilities"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "workers_available",
+          "capabilities"
+        ],
+        "title": "BatchReadiness"
+      },
+      "Capability": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "worker_offline",
+              "disabled",
+              "loading",
+              "cold",
+              "warm"
+            ],
+            "title": "State"
+          }
+        },
+        "type": "object",
+        "required": [
+          "available",
+          "state"
+        ],
+        "title": "Capability"
+      },
       "CompleteVoiceResponse": {
         "properties": {
           "id": {
@@ -1518,6 +1878,473 @@
         ],
         "title": "InitVoiceResponse"
       },
+      "Job": {
+        "properties": {
+          "media": {
+            "$ref": "#/components/schemas/Upload"
+          },
+          "source_mode": {
+            "type": "string",
+            "enum": [
+              "ocr",
+              "stt",
+              "hybrid"
+            ],
+            "title": "Source Mode"
+          },
+          "source_language": {
+            "type": "string",
+            "pattern": "^[A-Za-z-]{2,24}$",
+            "title": "Source Language",
+            "default": "auto"
+          },
+          "output": {
+            "type": "string",
+            "enum": [
+              "transcript",
+              "translation",
+              "video"
+            ],
+            "title": "Output",
+            "default": "transcript"
+          },
+          "target_language": {
+            "type": "string",
+            "pattern": "^[A-Za-z-]{2,24}$",
+            "title": "Target Language",
+            "default": "vi"
+          },
+          "voice": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice"
+          },
+          "roi": {
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Roi",
+            "default": [
+              0.0,
+              0.65,
+              1.0,
+              0.35
+            ]
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Priority",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "media",
+          "source_mode"
+        ],
+        "title": "Job"
+      },
+      "JobReceipt": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "description": "Job ID for GET /v1/jobs/{job_id}."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "title": "JobReceipt"
+      },
+      "JobStatus": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "description": "Job ID for GET /v1/jobs/{job_id}."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "RUNNING",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED"
+            ],
+            "title": "State"
+          },
+          "deadline_ms": {
+            "type": "integer",
+            "title": "Deadline Ms",
+            "description": "Unix timestamp in milliseconds."
+          },
+          "stages": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/StageStatus"
+            },
+            "type": "object",
+            "title": "Stages"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "download": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download",
+            "description": "Signed result URL. Present when the result can be downloaded."
+          },
+          "expires_in": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires In"
+          },
+          "subtitles": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subtitles"
+          },
+          "text_regions": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text Regions",
+            "description": "Signed OCR coordinates JSON URL when available."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "state",
+          "deadline_ms",
+          "stages"
+        ],
+        "title": "JobStatus"
+      },
+      "MediaUpload": {
+        "properties": {
+          "method": {
+            "type": "string",
+            "const": "PUT",
+            "title": "Method"
+          },
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Headers",
+            "description": "Use the returned headers for the exact original file."
+          },
+          "expires_in": {
+            "type": "integer",
+            "title": "Expires In"
+          }
+        },
+        "type": "object",
+        "required": [
+          "method",
+          "url",
+          "headers",
+          "expires_in"
+        ],
+        "title": "MediaUpload"
+      },
+      "OCR": {
+        "properties": {
+          "media": {
+            "$ref": "#/components/schemas/Upload"
+          },
+          "source_language": {
+            "type": "string",
+            "pattern": "^[A-Za-z-]{2,24}$",
+            "title": "Source Language",
+            "default": "auto"
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Priority",
+            "default": 0
+          },
+          "roi": {
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Roi",
+            "description": "Normalized [x, y, width, height]. The default covers the full frame.",
+            "default": [
+              0,
+              0,
+              1,
+              1
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "media"
+        ],
+        "title": "OCR"
+      },
+      "Recognition": {
+        "properties": {
+          "media": {
+            "$ref": "#/components/schemas/Upload"
+          },
+          "source_language": {
+            "type": "string",
+            "pattern": "^[A-Za-z-]{2,24}$",
+            "title": "Source Language",
+            "default": "auto"
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Priority",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "media"
+        ],
+        "title": "Recognition"
+      },
+      "Speech": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 1500,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "voice": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice",
+            "description": "Preset slug or your tenant's ready clone ID. Defaults to the server preset."
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Priority",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "Speech"
+      },
+      "StageStatus": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "BLOCKED",
+              "READY",
+              "RUNNING",
+              "RETRY_WAIT",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED"
+            ],
+            "title": "State"
+          },
+          "attempts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempts"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "retry_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry At"
+          },
+          "checkpoints": {
+            "type": "integer",
+            "title": "Checkpoints"
+          },
+          "pending_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "worker_offline",
+                  "waiting_scheduler",
+                  "waiting_engine"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "checkpoints"
+        ],
+        "title": "StageStatus"
+      },
+      "Upload": {
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Sha256",
+            "description": "Lowercase hexadecimal SHA-256 of the original file bytes."
+          },
+          "size": {
+            "type": "integer",
+            "maximum": 536870912.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Size",
+            "description": "Exact size in bytes. Images are limited to 16 MiB."
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "video/mp4",
+              "video/webm",
+              "audio/wav",
+              "audio/mpeg",
+              "audio/flac",
+              "audio/mp4",
+              "audio/ogg",
+              "image/png",
+              "image/jpeg"
+            ],
+            "title": "Content Type"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "sha256",
+          "size",
+          "content_type"
+        ],
+        "title": "Upload"
+      },
       "ValidationError": {
         "properties": {
           "loc": {
@@ -1634,310 +2461,12 @@
           "updated_at"
         ],
         "title": "VoiceStatusResponse"
-      },
-      "BatchReadiness": {
-        "properties": {
-          "status": {
-            "type": "string",
-            "enum": [
-              "ok",
-              "degraded",
-              "worker_offline",
-              "queue_unavailable"
-            ],
-            "title": "Status"
-          },
-          "workers_available": {
-            "type": "boolean",
-            "title": "Workers Available"
-          },
-          "capabilities": {
-            "additionalProperties": {
-              "$ref": "#/components/schemas/Capability"
-            },
-            "type": "object",
-            "title": "Capabilities"
-          }
-        },
-        "type": "object",
-        "required": [
-          "status",
-          "workers_available",
-          "capabilities"
-        ],
-        "title": "BatchReadiness"
-      },
-      "Capability": {
-        "properties": {
-          "available": {
-            "type": "boolean",
-            "title": "Available"
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "worker_offline",
-              "disabled",
-              "loading",
-              "cold",
-              "warm"
-            ],
-            "title": "State"
-          }
-        },
-        "type": "object",
-        "required": [
-          "available",
-          "state"
-        ],
-        "title": "Capability"
-      },
-      "Job": {
-        "properties": {
-          "media": {
-            "$ref": "#/components/schemas/Upload"
-          },
-          "source_mode": {
-            "type": "string",
-            "enum": [
-              "ocr",
-              "stt",
-              "hybrid"
-            ],
-            "title": "Source Mode"
-          },
-          "source_language": {
-            "type": "string",
-            "pattern": "^[A-Za-z-]{2,24}$",
-            "title": "Source Language",
-            "default": "auto"
-          },
-          "output": {
-            "type": "string",
-            "enum": [
-              "transcript",
-              "translation",
-              "video"
-            ],
-            "title": "Output",
-            "default": "transcript"
-          },
-          "target_language": {
-            "type": "string",
-            "pattern": "^[A-Za-z-]{2,24}$",
-            "title": "Target Language",
-            "default": "vi"
-          },
-          "voice": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Voice"
-          },
-          "roi": {
-            "prefixItems": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              }
-            ],
-            "type": "array",
-            "maxItems": 4,
-            "minItems": 4,
-            "title": "Roi",
-            "default": [
-              0.0,
-              0.65,
-              1.0,
-              0.35
-            ]
-          },
-          "priority": {
-            "type": "integer",
-            "maximum": 3.0,
-            "minimum": 0.0,
-            "title": "Priority",
-            "default": 0
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "media",
-          "source_mode"
-        ],
-        "title": "Job"
-      },
-      "OCR": {
-        "properties": {
-          "media": {
-            "$ref": "#/components/schemas/Upload"
-          },
-          "source_language": {
-            "type": "string",
-            "pattern": "^[A-Za-z-]{2,24}$",
-            "title": "Source Language",
-            "default": "auto"
-          },
-          "priority": {
-            "type": "integer",
-            "maximum": 3.0,
-            "minimum": 0.0,
-            "title": "Priority",
-            "default": 0
-          },
-          "roi": {
-            "prefixItems": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "number"
-              }
-            ],
-            "type": "array",
-            "maxItems": 4,
-            "minItems": 4,
-            "title": "Roi",
-            "default": [
-              0,
-              0,
-              1,
-              1
-            ]
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "media"
-        ],
-        "title": "OCR"
-      },
-      "Recognition": {
-        "properties": {
-          "media": {
-            "$ref": "#/components/schemas/Upload"
-          },
-          "source_language": {
-            "type": "string",
-            "pattern": "^[A-Za-z-]{2,24}$",
-            "title": "Source Language",
-            "default": "auto"
-          },
-          "priority": {
-            "type": "integer",
-            "maximum": 3.0,
-            "minimum": 0.0,
-            "title": "Priority",
-            "default": 0
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "media"
-        ],
-        "title": "Recognition"
-      },
-      "Speech": {
-        "properties": {
-          "text": {
-            "type": "string",
-            "maxLength": 1500,
-            "minLength": 1,
-            "title": "Text"
-          },
-          "voice": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Voice"
-          },
-          "priority": {
-            "type": "integer",
-            "maximum": 3.0,
-            "minimum": 0.0,
-            "title": "Priority",
-            "default": 0
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "text"
-        ],
-        "title": "Speech"
-      },
-      "Upload": {
-        "properties": {
-          "sha256": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Sha256"
-          },
-          "size": {
-            "type": "integer",
-            "maximum": 536870912.0,
-            "exclusiveMinimum": 0.0,
-            "title": "Size"
-          },
-          "content_type": {
-            "type": "string",
-            "enum": [
-              "video/mp4",
-              "video/webm",
-              "audio/wav",
-              "audio/mpeg",
-              "audio/flac",
-              "audio/mp4",
-              "audio/ogg",
-              "image/png",
-              "image/jpeg"
-            ],
-            "title": "Content Type"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "sha256",
-          "size",
-          "content_type"
-        ],
-        "title": "Upload"
       }
     },
     "securitySchemes": {
       "HTTPBearer": {
         "type": "http",
-        "description": "Required when TTS_API_KEY is configured. A trusted same-origin proxy can authenticate the browser separately and inject this header upstream.",
+        "description": "Tenant API token for batch processing and job status. Also used by legacy playback when authentication is configured.",
         "scheme": "bearer"
       },
       "VoiceAdmin": {
@@ -1946,5 +2475,27 @@
         "scheme": "bearer"
       }
     }
-  }
+  },
+  "tags": [
+    {
+      "name": "Health",
+      "description": "Worker and API readiness."
+    },
+    {
+      "name": "Batch processing",
+      "description": "OCR, STT, TTS and asynchronous job results."
+    },
+    {
+      "name": "Voice cloning",
+      "description": "Voice catalog and tenant admin enrollment."
+    },
+    {
+      "name": "Video",
+      "description": "Multi-stage video transcription, translation and dubbing."
+    },
+    {
+      "name": "Legacy playback",
+      "description": "Synchronous playback for live workers."
+    }
+  ]
 }

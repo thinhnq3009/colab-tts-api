@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from redis.exceptions import RedisError
 from starlette.requests import ClientDisconnect
 
@@ -48,11 +48,11 @@ class InitMetadata(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     name: str
-    content_type: str
-    size_bytes: int
-    sha256: str
+    content_type: str = Field(description="audio/wav or audio/mpeg.")
+    size_bytes: int = Field(description="Exact file size in bytes, up to the configured limit of at most 10 MiB.")
+    sha256: str = Field(description="Lowercase hexadecimal SHA-256 of the reference file.")
     denoise: bool = True
-    consent_confirmed: bool
+    consent_confirmed: bool = Field(description="Set true when you have permission to clone this voice.")
 
 
 VoiceStatus = Literal["upload_pending", "queued", "cloning", "ready", "failed", "expired", "deleted"]
@@ -153,7 +153,7 @@ async def _read_metadata(request: Request) -> InitMetadata:
 
 
 def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices") -> APIRouter:
-    router = APIRouter(prefix=prefix, tags=["Voice cloning"])
+    router = APIRouter(prefix=prefix, tags=["Voice cloning" if prefix == "/v1/voices" else "Legacy playback"])
 
     async def authorize(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(ADMIN_BEARER)],
@@ -170,6 +170,10 @@ def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices
     Admin = Annotated[str | Response, Depends(authorize)]
 
     @router.post("/clone", status_code=201, summary="Create or replay a voice upload request",
+                 description="Use the VoiceAdmin token. Submit metadata for a WAV or MP3 reference within the configured "
+                             "duration limit (at most 30 seconds). If `upload` is returned, POST to its S3 URL as "
+                             "multipart/form-data with all returned fields followed by the binary `file` field. "
+                             "Keep the API bearer on dispatcher requests. Then call the voice's `/complete` endpoint.",
                  response_model=InitVoiceResponse,
                  responses=AUTH_ERRORS | STATE_ERRORS | {
                      400: {"description": "Invalid metadata, consent or idempotency key."},
@@ -180,7 +184,11 @@ def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices
                      "parameters": [{"name": "Idempotency-Key", "in": "header", "required": True,
                                      "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
                      "requestBody": {"required": True, "content": {
-                         "application/json": {"schema": InitMetadata.model_json_schema()},
+                         "application/json": {"schema": InitMetadata.model_json_schema(), "examples": {
+                             "wav": {"summary": "Example only. Replace the checksum and size with your file's values.",
+                                     "value": {"name": "Giọng mẫu", "content_type": "audio/wav", "size_bytes": 192044,
+                                               "sha256": "a" * 64, "denoise": True, "consent_confirmed": False}},
+                         }},
                      }},
                  })
     async def initiate(request: Request, tenant: Admin):
@@ -242,6 +250,7 @@ def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices
             return _error(503, "voice_service_unavailable")
 
     @router.post("/{voice_id}/complete", status_code=202, summary="Verify the uploaded reference and queue enrollment",
+                 description="Call after the S3 form upload succeeds. Poll the voice status using the same admin token.",
                  response_model=CompleteVoiceResponse,
                  responses=AUTH_ERRORS | STATE_ERRORS)
     async def complete(request: Request, voice_id: str, tenant: Admin):
@@ -295,6 +304,8 @@ def voice_routes(settings: Settings, auth: VoiceAuth, *, prefix="/api/tts/voices
             return _error(503, "voice_service_unavailable")
 
     @router.get("/{voice_id}", summary="Read voice enrollment status", response_model=VoiceStatusResponse,
+                description="When status is `ready`, pass `id` as `voice` to `POST /v1/tts`. "
+                            "If enrollment fails, inspect `error_code`.",
                 responses=AUTH_ERRORS)
     async def status(request: Request, voice_id: str, tenant: Admin):
         if isinstance(tenant, Response):

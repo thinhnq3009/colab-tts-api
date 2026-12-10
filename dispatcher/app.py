@@ -28,10 +28,25 @@ from .waiters import Notifications
 bearer = HTTPBearer(
     auto_error=False,
     description=(
-        "Required when TTS_API_KEY is configured. A trusted same-origin proxy can "
-        "authenticate the browser separately and inject this header upstream."
+        "Tenant API token for batch processing and job status. "
+        "Also used by legacy playback when authentication is configured."
     ),
 )
+BATCH_DOCS = """Batch API cho OCR, STT, TTS và tạo giọng clone.
+
+1. **Kiểm tra Colab** bằng `GET /v1/health/ready`. Engine `cold` sẽ nạp model khi nhận việc.
+2. Bấm **Authorize** và nhập token tenant vào **HTTPBearer**. Nhập token admin cùng tenant vào **VoiceAdmin**
+   nếu cần tạo, kiểm tra hoặc xóa giọng clone. Dán giá trị token, Swagger sẽ thêm tiền tố `Bearer`.
+3. **TTS** dùng `POST /v1/tts`. **OCR/STT** gọi `POST /v1/uploads`, tải file gốc lên URL S3
+   rồi gửi metadata đó vào `POST /v1/ocr` hoặc `POST /v1/stt`.
+4. **Clone giọng** gọi `POST /v1/voices/clone`, upload mẫu qua form S3 rồi gọi `/complete`.
+   Khi giọng hiện `ready`, dùng ID đó trong trường `voice` của TTS.
+5. Gửi một `Idempotency-Key` mới cho mỗi nội dung mới. Với job xử lý, lấy `id` từ phản hồi
+   `202` và gọi `GET /v1/jobs/{job_id}` đến khi nhận được kết quả.
+
+Dùng curl hoặc Postman cho bước upload trực tiếp lên S3. Các request còn lại có thể chạy trong Swagger
+qua **Try it out**. Kết quả job có URL tải ký sẵn trong trường `download`.
+"""
 PLAYBACK_RESPONSES = {
     302: {
         "description": "Issue a fresh S3 GET URL after a successful upload or cache hit.",
@@ -156,11 +171,18 @@ def create_app(
             yield
 
     app = FastAPI(
-        title="Distributed TTS Dispatcher",
+        title="Universal AI Worker API" if settings.universal_video_enabled else "Distributed TTS Dispatcher",
         version="1.0.0",
-        description="Batch OCR, STT, TTS and voice enrollment with direct S3 uploads and downloads."
-                    if settings.universal_video_enabled else
-                    "Synchronous HTTP playback backed by Redis and direct S3 media download.",
+        description=BATCH_DOCS if settings.universal_video_enabled else
+        "Synchronous HTTP playback backed by Redis and direct S3 media download.",
+        openapi_tags=[
+            {"name": "Health", "description": "Worker and API readiness."},
+            {"name": "Batch processing", "description": "OCR, STT, TTS and asynchronous job results."},
+            {"name": "Voice cloning", "description": "Voice catalog and tenant admin enrollment."},
+            {"name": "Video", "description": "Multi-stage video transcription, translation and dubbing."},
+            {"name": "Legacy playback", "description": "Synchronous playback for live workers."},
+        ] if settings.universal_video_enabled else None,
+        swagger_ui_parameters={"docExpansion": "list", "filter": True, "persistAuthorization": False},
         lifespan=lifespan,
     )
     if settings.universal_video_enabled:
@@ -184,11 +206,11 @@ def create_app(
             expose_headers=["X-Request-Id", "X-TTS-Cache", "Retry-After"],
         )
 
-    @app.get("/health/live")
+    @app.get("/health/live", tags=["Health"])
     async def live():
         return {"status": "ok"}
 
-    @app.get("/api/tts/voices", summary="List enabled voice slugs for playback")
+    @app.get("/api/tts/voices", tags=["Legacy playback"], summary="List enabled voice slugs for playback")
     async def list_voices(
         request: Request,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
@@ -213,10 +235,13 @@ def create_app(
 
     app.include_router(voice_routes(settings, voice_auth))
     if settings.universal_video_enabled:
-        app.add_api_route("/v1/voices", list_voices, methods=["GET"], summary="List available TTS voices")
+        app.add_api_route("/v1/voices", list_voices, methods=["GET"], tags=["Voice cloning"],
+                          summary="List presets and ready cloned voices",
+                          description="Use the tenant bearer to include ready clones from that tenant. "
+                                      "Use a voice's slug in the `voice` field of `POST /v1/tts`.")
         app.include_router(voice_routes(settings, voice_auth, prefix="/v1/voices"))
 
-    @app.get("/health/ready", responses={503: {"description": "Redis unavailable."}})
+    @app.get("/health/ready", tags=["Legacy playback"], responses={503: {"description": "Redis unavailable."}})
     async def ready(request: Request):
         try:
             async with asyncio.timeout(settings.redis_socket_timeout_ms / 1_000):
@@ -231,6 +256,7 @@ def create_app(
 
     @app.get(
         "/api/tts",
+        tags=["Legacy playback"],
         status_code=302,
         response_class=RedirectResponse,
         responses=PLAYBACK_RESPONSES,

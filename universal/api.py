@@ -4,7 +4,7 @@ import json
 from typing import Annotated, Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Path, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -20,15 +20,41 @@ from .storage import IntegrityError, Storage
 ID = r"^[0-9a-f]{32}$"
 SHA = r"^[0-9a-f]{64}$"
 BATCH_CAPABILITIES = ("ocr", "stt", "tts", "voice_clone")
+BATCH_TAG = ["Batch processing"]
 INPUT_TYPES = Literal["video/mp4", "video/webm", "audio/wav", "audio/mpeg", "audio/flac",
                       "audio/mp4", "audio/ogg", "image/png", "image/jpeg"]
-RequestId = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
+RequestId = Annotated[str, Header(
+    alias="Idempotency-Key", min_length=1, max_length=128,
+    description="Use a unique key per submission. Reuse the same key and body to recover the original job ID.",
+)]
+
+UPLOAD_THEN_SUBMIT = (
+    "Call `POST /v1/uploads` and PUT the file to S3 first. "
+    "Reuse the same SHA-256, byte size and content type in `media`. Poll `GET /v1/jobs/{job_id}` with the returned `id`."
+)
+API_ERRORS = {
+    401: {"description": "Tenant bearer is missing or invalid."},
+    503: {"description": "Redis, S3, or a required engine revision is unavailable."},
+}
+JOB_ERRORS = API_ERRORS | {
+    409: {"description": "This Idempotency-Key was already used with different input."},
+    429: {"description": "The queue or upload rate limit is reached."},
+}
+JOB_LOOKUP_ERRORS = API_ERRORS | {404: {"description": "Job does not exist or belongs to another tenant."}}
+IMAGE_EXAMPLE = {"sha256": "a" * 64, "size": 26340, "content_type": "image/png"}
+AUDIO_EXAMPLE = {"sha256": "b" * 64, "size": 82040, "content_type": "audio/mpeg"}
+TTS_EXAMPLES = {
+    "preset": {"summary": "Preset Ngọc Huyền",
+               "value": {"text": "Xin chào, đây là bài kiểm tra TTS.", "voice": "ngoc-huyen"}},
+    "clone": {"summary": "Ready cloned voice",
+              "value": {"text": "Xin chào, đây là giọng đã tạo.", "voice": "clone-00000000-0000-0000-0000-000000000001"}},
+}
 
 
 class Upload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    sha256: str = Field(pattern=SHA)
-    size: int = Field(gt=0, le=MAX_BYTES)
+    sha256: str = Field(pattern=SHA, description="Lowercase hexadecimal SHA-256 of the original file bytes.")
+    size: int = Field(gt=0, le=MAX_BYTES, description="Exact size in bytes. Images are limited to 16 MiB.")
     content_type: INPUT_TYPES
 
     @model_validator(mode="after")
@@ -71,13 +97,17 @@ class Recognition(BaseModel):
 
 
 class OCR(Recognition):
-    roi: tuple[float, float, float, float] = (0, 0, 1, 1)
+    roi: tuple[float, float, float, float] = Field(
+        default=(0, 0, 1, 1), description="Normalized [x, y, width, height]. The default covers the full frame.",
+    )
 
 
 class Speech(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     text: str = Field(min_length=1, max_length=1500)
-    voice: str | None = Field(default=None, max_length=64)
+    voice: str | None = Field(
+        default=None, max_length=64, description="Preset slug or your tenant's ready clone ID. Defaults to the server preset.",
+    )
     priority: int = Field(default=0, ge=0, le=3)
 
 
@@ -92,6 +122,37 @@ class BatchReadiness(BaseModel):
     capabilities: dict[str, Capability]
 
 
+class MediaUpload(BaseModel):
+    method: Literal["PUT"]
+    url: str
+    headers: dict[str, str] = Field(description="Use the returned headers for the exact original file.")
+    expires_in: int
+
+
+class JobReceipt(BaseModel):
+    id: str = Field(pattern=ID, description="Job ID for GET /v1/jobs/{job_id}.")
+
+
+class StageStatus(BaseModel):
+    state: Literal["BLOCKED", "READY", "RUNNING", "RETRY_WAIT", "SUCCEEDED", "FAILED", "CANCELLED"]
+    attempts: int | None = None
+    error: str | None = None
+    retry_at: int | None = None
+    checkpoints: int
+    pending_reason: Literal["worker_offline", "waiting_scheduler", "waiting_engine"] | None = None
+
+
+class JobStatus(JobReceipt):
+    state: Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"]
+    deadline_ms: int = Field(description="Unix timestamp in milliseconds.")
+    stages: dict[str, StageStatus]
+    error: str | None = None
+    download: str | None = Field(default=None, description="Signed result URL. Present when the result can be downloaded.")
+    expires_in: int | None = None
+    subtitles: str | None = None
+    text_regions: str | None = Field(default=None, description="Signed OCR coordinates JSON URL when available.")
+
+
 def media_key(tenant, digest):
     return f"uai/v1/{tenant}/input/{digest}"
 
@@ -101,8 +162,9 @@ def checksum(digest):
 
 
 def router(settings, auth):
-    api = APIRouter(prefix="/v1", tags=["universal-ai"])
-    bearer = HTTPBearer(auto_error=False)
+    api = APIRouter(prefix="/v1")
+    bearer = HTTPBearer(auto_error=False, description="Tenant API token for batch processing and job status. "
+                        "Also used by legacy playback when authentication is configured.")
 
     async def tenant_id(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
         tenant, _ = auth.identify(credentials)
@@ -116,7 +178,9 @@ def router(settings, auth):
     api.dependencies.append(Depends(no_store))
     Tenant = Annotated[str, Depends(tenant_id)]
 
-    @api.get("/health/ready", response_model=BatchReadiness,
+    @api.get("/health/ready", tags=["Health"], summary="Check batch worker capabilities",
+             description="Check OCR, STT, TTS and voice cloning. Configured engines accept jobs while cold or loading.",
+             response_model=BatchReadiness,
              responses={503: {"description": "Batch worker or queue unavailable.", "model": BatchReadiness}})
     async def batch_ready(request: Request):
         try:
@@ -146,9 +210,17 @@ def router(settings, auth):
             status_code=200 if heartbeat else 503, headers={"Cache-Control": "no-store"},
         )
 
-    @api.post("/video/uploads")
-    @api.post("/uploads")
-    async def upload(body: Upload, request: Request, tenant: Tenant):
+    @api.post("/video/uploads", tags=["Video"], summary="Create a video upload URL",
+              response_model=MediaUpload, responses=API_ERRORS | {429: {"description": "Upload rate limit reached."}})
+    @api.post("/uploads", tags=BATCH_TAG, summary="Create a media upload URL", response_model=MediaUpload,
+              description="Send file metadata here. Then PUT the original binary file directly to the returned S3 URL "
+                          "with the returned headers and no API bearer. A 412 from S3 means that digest already exists. "
+                          "Submit the job with the same metadata after upload.",
+              responses=API_ERRORS | {429: {"description": "Upload rate limit reached."}})
+    async def upload(body: Annotated[Upload, Body(openapi_examples={
+        "image": {"summary": "Example image metadata", "value": IMAGE_EXAMPLE},
+        "audio": {"summary": "Example audio metadata", "value": AUDIO_EXAMPLE},
+    })], request: Request, tenant: Tenant):
         state = request.app.state
         try:
             if not await state.video_queue.run("upload_budget", tenant):
@@ -173,24 +245,35 @@ def router(settings, auth):
             raise HTTPException(503, "storage_unavailable") from None
         return {"method": "PUT", "url": url, "headers": headers, "expires_in": 300}
 
-    @api.post("/ocr", status_code=202)
-    async def submit_ocr(body: OCR, request: Request, tenant: Tenant, idem: RequestId):
+    @api.post("/ocr", tags=BATCH_TAG, status_code=202, summary="Recognize text in an image or video",
+              description=UPLOAD_THEN_SUBMIT, response_model=JobReceipt, responses=JOB_ERRORS)
+    async def submit_ocr(body: Annotated[OCR, Body(openapi_examples={
+        "image": {"summary": "PNG image", "value": {"media": IMAGE_EXAMPLE}},
+    })], request: Request, tenant: Tenant, idem: RequestId):
         try:
             job = Job(**body.model_dump(), source_mode="ocr")
         except ValueError:
             raise HTTPException(422, "invalid_ocr_input") from None
         return await submit(job, request, tenant, idem)
 
-    @api.post("/stt", status_code=202)
-    async def submit_stt(body: Recognition, request: Request, tenant: Tenant, idem: RequestId):
+    @api.post("/stt", tags=BATCH_TAG, status_code=202, summary="Transcribe audio or video",
+              description=UPLOAD_THEN_SUBMIT, response_model=JobReceipt, responses=JOB_ERRORS)
+    async def submit_stt(body: Annotated[Recognition, Body(openapi_examples={
+        "audio": {"summary": "Vietnamese MP3", "value": {"media": AUDIO_EXAMPLE, "source_language": "vi"}},
+    })], request: Request, tenant: Tenant, idem: RequestId):
         try:
             job = Job(**body.model_dump(), source_mode="stt")
         except ValueError:
             raise HTTPException(422, "invalid_stt_input") from None
         return await submit(job, request, tenant, idem)
 
-    @api.post("/tts", status_code=202)
-    async def submit_tts(body: Speech, request: Request, tenant: Tenant, idem: RequestId):
+    @api.post("/tts", tags=BATCH_TAG, status_code=202, summary="Generate an MP3 with a preset or cloned voice",
+              description="Submit text as JSON. List voices using `GET /v1/voices`. "
+                          "Poll `GET /v1/jobs/{job_id}` with the returned ID and open `download` when ready. "
+                          "Replace the placeholder clone ID with one whose status is `ready`.",
+              response_model=JobReceipt, responses=JOB_ERRORS)
+    async def submit_tts(body: Annotated[Speech, Body(openapi_examples=TTS_EXAMPLES)],
+                         request: Request, tenant: Tenant, idem: RequestId):
         state = request.app.state
         payload = body.text.encode()
         sha = hashlib.sha256(payload).hexdigest()
@@ -227,7 +310,8 @@ def router(settings, auth):
     def tts_options():
         return {"pitch": settings.pitch, "encoder_revision": settings.encoder_revision}
 
-    @api.post("/video/jobs", status_code=202)
+    @api.post("/video/jobs", tags=["Video"], status_code=202, summary="Submit a video processing job",
+              description=UPLOAD_THEN_SUBMIT, response_model=JobReceipt, responses=JOB_ERRORS)
     async def submit(body: Job, request: Request, tenant: Tenant, idem: RequestId):
         state = request.app.state
         spec = body.model_dump(mode="json")
@@ -282,8 +366,13 @@ def router(settings, auth):
 
     JobId = Annotated[str, Path(pattern=ID)]
 
-    @api.get("/video/jobs/{job_id}")
-    @api.get("/jobs/{job_id}")
+    @api.get("/video/jobs/{job_id}", tags=["Video"], summary="Read video job progress",
+             response_model=JobStatus, response_model_exclude_unset=True, responses=JOB_LOOKUP_ERRORS)
+    @api.get("/jobs/{job_id}", tags=BATCH_TAG, summary="Read job progress and signed results",
+             description="Poll until `SUCCEEDED`, `FAILED`, or `CANCELLED`. Open `download` for MP3, JSON or video. "
+                         "When present, `text_regions` contains OCR timestamps and coordinates. Request job status again "
+                         "for a fresh signed URL if the previous URL expires.",
+             response_model=JobStatus, response_model_exclude_unset=True, responses=JOB_LOOKUP_ERRORS)
     async def status(job_id: JobId, request: Request, tenant: Tenant):
         state = request.app.state
         job, stages, voice_valid = await read(state, job_id, tenant)
@@ -328,10 +417,16 @@ def router(settings, auth):
             result["error"] = "voice_changed"
         return result
 
-    @api.post("/jobs/{job_id}/cancel", status_code=202)
-    @api.post("/jobs/{job_id}/retry", status_code=202)
-    @api.post("/video/jobs/{job_id}/cancel", status_code=202)
-    @api.post("/video/jobs/{job_id}/retry", status_code=202)
+    transition_errors = JOB_LOOKUP_ERRORS | {409: {"description": "Job cannot make this transition."}}
+
+    @api.post("/jobs/{job_id}/cancel", tags=BATCH_TAG, status_code=202, summary="Cancel a batch job",
+              response_model=JobReceipt, responses=transition_errors)
+    @api.post("/jobs/{job_id}/retry", tags=BATCH_TAG, status_code=202, summary="Retry a failed batch job",
+              response_model=JobReceipt, responses=transition_errors)
+    @api.post("/video/jobs/{job_id}/cancel", tags=["Video"], status_code=202, summary="Cancel a video job",
+              response_model=JobReceipt, responses=transition_errors)
+    @api.post("/video/jobs/{job_id}/retry", tags=["Video"], status_code=202, summary="Retry a failed video job",
+              response_model=JobReceipt, responses=transition_errors)
     async def transition(job_id: JobId, request: Request, tenant: Tenant):
         state = request.app.state
         await read(state, job_id, tenant)
