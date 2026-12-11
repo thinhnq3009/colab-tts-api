@@ -54,11 +54,25 @@ class ModelCache:
         token = hashlib.sha256(json.dumps(patterns, sort_keys=True).encode()).hexdigest()[:12]
         persistent = self.drive / "hf"
         manifest_file = persistent / folder / f"{revision}-{token}.json"
+        target = self.local / "hf" / folder / "snapshots" / revision
         if manifest_file.is_file():
             manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-            source = persistent / folder / "snapshots" / revision
-            if not manifest or any(not (source / name).is_file() for name in manifest):
+            if not manifest:
                 raise ValueError("model_cache_incomplete")
+            if target.is_dir():
+                verify(target, manifest)
+                return target
+            source = persistent / folder / "snapshots" / revision
+            for name in manifest:
+                relative = Path(name)
+                if relative.anchor or ".." in relative.parts:
+                    raise ValueError("invalid_model_cache_path")
+            missing = [name for name in manifest if not (source / name).is_file()]
+            if missing:
+                # Drive can retain snapshot symlinks after their blobs are lost.
+                # Reuse the original manifest to verify recovered files on the SSD.
+                source = Path(snapshot_download(repo, revision=revision, cache_dir=persistent,
+                                                allow_patterns=missing))
         else:
             info = HfApi().model_info(repo, revision=revision, files_metadata=True)
             if info.sha != revision:
@@ -89,7 +103,6 @@ class ModelCache:
             temporary = manifest_file.with_suffix(".tmp")
             temporary.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
             temporary.replace(manifest_file)
-        target = self.local / "hf" / folder / "snapshots" / revision
         # HF uses symlinks to blobs in Drive caches. Verify the bytes after copying to SSD.
         return install_snapshot(source, target, manifest)
 
