@@ -8,4 +8,5 @@ __pycache__/
 .ipynb_checkpoints/
 build/
 .deploy/
-worker-session.json
+*worker-session*.json
+!deploy/worker-session.example.json

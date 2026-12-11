@@ -28,7 +28,7 @@ class Supervisor:
         self.lease_ms, self.interval, self.drain = lease_ms, heartbeat_ms / 1000, drain
         self.owner = uuid4().hex
         self.busy = {}
-        self.concurrent_kinds = set()
+        self.overlapping = set()
         self.metrics = Counter()
         self.samples = Counter()
         self.started = time.monotonic()
@@ -40,19 +40,28 @@ class Supervisor:
     async def heartbeat(self):
         stats = self.scheduler.resources
         kinds = (*CPU, *self.scheduler.models)
-        warm = [kind for kind, model in self.scheduler.models.items()
-                if model.state in {State.READY, State.IDLE, State.RUNNING}]
+        slots = self.scheduler.gpu_slots
+        warm = sorted({model.kind for model in slots.values()
+                       if model.state in {State.READY, State.IDLE, State.RUNNING}})
         configured = (*kinds, "voice_clone") if self.enrollment else kinds
-        loading = [kind for kind, model in self.scheduler.models.items() if model.state == State.LOADING]
-        if self.enrollment and "tts" in warm:
+        loading = sorted({model.kind for model in slots.values()
+                          if model.state == State.LOADING and model.kind not in warm})
+        primary_tts = self.scheduler.models.get("tts")
+        if self.enrollment and primary_tts.state in {State.READY, State.IDLE, State.RUNNING}:
             warm.append("voice_clone")
-        if self.enrollment and "tts" in loading:
+        if self.enrollment and primary_tts.state == State.LOADING:
             loading.append("voice_clone")
         data = {"mode": self.scheduler.mode, "configured": configured, "warm": warm, "loading": loading,
                 "resources": vars(stats) if stats else {}, "counters": dict(self.metrics),
                 "model_seconds": dict(self.samples), "uptime_seconds": time.monotonic() - self.started}
-        data["model_loading_seconds"] = {kind: model.loading_seconds for kind, model in self.scheduler.models.items()}
-        data["model_evictions"] = {kind: model.evictions for kind, model in self.scheduler.models.items()}
+        data["model_loading_seconds"] = {kind: sum(model.loading_seconds for model in slots.values() if model.kind == kind)
+                                         for kind in self.scheduler.models}
+        data["model_evictions"] = {kind: sum(model.evictions for model in slots.values() if model.kind == kind)
+                                   for kind in self.scheduler.models}
+        if self.scheduler.mode == "parallel":
+            active = Counter(slots[slot].kind for slot, task in self.busy.items() if slot in slots and not task.done())
+            data["gpu_slots"] = {"active": sum(active.values()), "by_engine": dict(active),
+                                 "limit": self.scheduler.parallel_limit}
         data["video_minutes_per_hour"] = self.metrics["video_duration_ms"] * .06 / max(1, data["uptime_seconds"])
         data["queue"] = {}
         async with self.queue.redis.pipeline(transaction=False) as pipe:
@@ -84,8 +93,14 @@ class Supervisor:
             elif self.enrollment_ready_at is None:
                 self.enrollment_ready_at = time.time() * 1000
         if self.enrollment_ready_at is not None:
-            candidate = Candidate(ENROLLMENT_ID, "tts", self.enrollment_ready_at)
-            return [*(item for item in candidates if item.kind != "tts"), candidate]
+            queued_at = self.enrollment_ready_at
+            if self.scheduler.mode == "parallel":
+                # Compete with OCR/STT as before and get first pick of the next TTS slot.
+                queued_at = min(queued_at, min((item.queued_at - 5000 * item.priority - 1
+                                              for item in candidates if item.kind == "tts"), default=queued_at))
+                return [*candidates, Candidate(ENROLLMENT_ID, "tts", queued_at)]
+            return [*(item for item in candidates if item.kind != "tts"),
+                    Candidate(ENROLLMENT_ID, "tts", queued_at)]
         return candidates
 
     async def execute_enrollment(self, claim):
@@ -93,6 +108,7 @@ class Supervisor:
             await self.enrollment.process(claim)
         except EngineUnavailable as error:
             if isinstance(error.__cause__, ModelError) and str(error.__cause__) == "cuda_oom":
+                self.metrics["oom"] += 1
                 self.scheduler.oom("tts")
             self.metrics["voice_clone_engine_error"] += 1
 
@@ -128,9 +144,10 @@ class Supervisor:
             return str(error), False
         return "invalid_stage_output", False
 
-    async def execute(self, claim):
+    async def execute(self, claim, slot=None):
         kind = claim.stage["kind"]
-        model = self.scheduler.models.get(kind)
+        slot = slot or kind
+        model = self.scheduler.gpu_slots.get(slot)
         start = time.monotonic()
         initial_checkpoints = len(claim.stage.get("checkpoints", {}))
         self.metrics["checkpoint_recovery"] += bool(claim.stage.get("checkpoints") and claim.stage.get("error"))
@@ -150,7 +167,7 @@ class Supervisor:
             if not committed:
                 raise LeaseLost()
             units = len(claim.stage.get("checkpoints", {})) - initial_checkpoints
-            self.scheduler.observe(kind, units, time.monotonic() - start, kind in self.concurrent_kinds)
+            self.scheduler.observe(kind, units, time.monotonic() - start, slot in self.overlapping)
             self.metrics[kind + "_slices"] += 1
             self.metrics[kind + "_checkpoint_units"] += units
             self.metrics[kind + "_configured_batch"] = batch
@@ -189,16 +206,57 @@ class Supervisor:
             self.samples[kind] += elapsed
             LOG.info("stage_slice job=%s engine=%s seconds=%.3f", claim.job["id"], kind, elapsed)
 
+    async def dispatch(self, candidates):
+        slots = self.scheduler.gpu_slots
+        blocked = set()
+        for item in self.scheduler.select(candidates, self.busy):
+            enrollment = item.job_id == ENROLLMENT_ID
+            if not enrollment and item.kind in blocked:
+                continue
+            slot = await self.scheduler.assign(item.kind, self.busy, primary_only=enrollment)
+            if slot is None:
+                if not enrollment:
+                    blocked.add(item.kind)
+                # Let an old GPU stage drain competing work if it needs a larger memory budget.
+                if (self.scheduler.mode == "parallel" and item.kind in slots and slots.keys() & self.busy.keys()
+                        and time.time() * 1000 - item.queued_at >= self.scheduler.max_wait * 1000):
+                    break
+                continue
+            if enrollment:
+                settings = self.enrollment.settings
+                claim = await self.enrollment.registry.claim(
+                    self.owner, self.scheduler.models["tts"].revision,
+                    settings.clone_lease_ms, settings.clone_max_attempts, block_ms=None,
+                )
+                self.prefer_enrollment = False
+                self.enrollment_ready_at = None
+                if not claim:
+                    continue
+                work = self.execute_enrollment(claim)
+            else:
+                claim = await self.queue.claim(item, self.owner, self.lease_ms)
+                if not claim:
+                    continue
+                if item.kind == "tts":
+                    self.prefer_enrollment = True
+                work = self.execute(claim, slot)
+            if slot in slots:
+                active = {other for other, task in self.busy.items() if other in slots and not task.done()}
+                if active:
+                    self.overlapping.update(active | {slot})
+                self.metrics["gpu_slots_peak"] = max(self.metrics["gpu_slots_peak"], len(active) + 1)
+            self.busy[slot] = asyncio.create_task(work)
+
     async def run(self, stop):
         heartbeat_at = 0
         cleanup = None
         try:
             while not stop.is_set():
-                for kind, task in list(self.busy.items()):
+                for slot, task in list(self.busy.items()):
                     if task.done():
                         task.result()
-                        del self.busy[kind]
-                        self.concurrent_kinds.discard(kind)
+                        del self.busy[slot]
+                        self.overlapping.discard(slot)
                 try:
                     await self.queue.reconcile()
                     now = time.monotonic()
@@ -213,29 +271,7 @@ class Supervisor:
                             cleanup = asyncio.create_task(self.enrollment.cleanup(stop))
                     candidates = await self.queue.ready((*CPU, *self.scheduler.models))
                     candidates = await self.enrollment_candidates(candidates, now)
-                    for item in self.scheduler.select(candidates, self.busy):
-                        if await self.scheduler.reserve(item.kind, self.busy):
-                            if item.job_id == ENROLLMENT_ID:
-                                settings = self.enrollment.settings
-                                claim = await self.enrollment.registry.claim(
-                                    self.owner, self.scheduler.models["tts"].revision,
-                                    settings.clone_lease_ms, settings.clone_max_attempts, block_ms=None,
-                                )
-                                self.prefer_enrollment = False
-                                self.enrollment_ready_at = None
-                                if claim:
-                                    self.busy["tts"] = asyncio.create_task(self.execute_enrollment(claim))
-                                continue
-                            claim = await self.queue.claim(item, self.owner, self.lease_ms)
-                            if claim:
-                                if item.kind == "tts":
-                                    self.prefer_enrollment = True
-                                if item.kind in self.scheduler.models:
-                                    active = {kind for kind, task in self.busy.items()
-                                              if kind in self.scheduler.models and not task.done()}
-                                    if active:
-                                        self.concurrent_kinds.update(active | {item.kind})
-                                self.busy[item.kind] = asyncio.create_task(self.execute(claim))
+                    await self.dispatch(candidates)
                 except RedisError as error:
                     heartbeat_at = 0
                     self.metrics["redis_errors"] += 1

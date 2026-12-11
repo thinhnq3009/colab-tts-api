@@ -1,0 +1,16 @@
+{
+  "REDIS_URL": "rediss://video-worker:URL_ENCODED_PASSWORD@redis.example.com:6379/0",
+  "REDIS_NAMESPACE": "tts:staging",
+  "REDIS_CA_PEM": "-----BEGIN CERTIFICATE-----\nREPLACE_WITH_REDIS_CA\n-----END CERTIFICATE-----\n",
+  "S3_REGION": "ap-southeast-1",
+  "S3_BUCKET": "REPLACE_WITH_BUCKET",
+  "S3_AUDIO_PREFIX": "tts/staging/audio",
+  "AWS_ACCESS_KEY_ID": "REPLACE_WITH_STS_ACCESS_KEY",
+  "AWS_SECRET_ACCESS_KEY": "REPLACE_WITH_STS_SECRET_KEY",
+  "AWS_SESSION_TOKEN": "REPLACE_WITH_STS_SESSION_TOKEN",
+  "Expiration": "YYYY-MM-DDTHH:MM:SS+00:00",
+  "GITHUB_TOKEN": "",
+  "TTS_VOICE_STORAGE_PREFIX": "tts/staging/voices",
+  "UAI_ENABLE_VOICE_CLONE": "0",
+  "UAI_S3_PROBE_KEY": ""
+}

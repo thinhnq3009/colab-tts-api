@@ -35,6 +35,11 @@ class Model:
         self.state = State.CACHED
         self.evictions = 0
         self.loading_seconds = 0.0
+        self.loaded_at = 0.0
+
+    def replica(self):
+        return Model(self.kind, self.revision, load_timeout=self.load_timeout,
+                     inference_timeout=self.inference_timeout)
 
     async def receive(self):
         line = await self.process.stdout.readline()
@@ -73,7 +78,8 @@ class Model:
                 if not (await self.receive()).get("ready"):
                     raise ModelError("model_not_ready")
             self.state = State.READY
-            elapsed = time.monotonic() - started
+            self.loaded_at = time.monotonic()
+            elapsed = self.loaded_at - started
             self.loading_seconds += elapsed
             LOG.info("model_ready engine=%s seconds=%.3f", self.kind, elapsed)
         except BaseException:

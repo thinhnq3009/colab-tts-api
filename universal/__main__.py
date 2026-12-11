@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 import sys
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,9 +52,12 @@ async def main_async(command_name):
             finally:
                 await model.close()
         return
-    mode = os.getenv("SCHEDULER_MODE", "phase")
-    if mode not in {"sequential", "phase", "concurrent", "adaptive"}:
+    mode = os.getenv("SCHEDULER_MODE", "parallel")
+    if mode not in {"sequential", "phase", "parallel", "concurrent", "adaptive"}:
         raise ValueError("Invalid SCHEDULER_MODE")
+    gpu_limit = int(os.getenv("UAI_GPU_SLOTS", "3"))
+    if not 1 <= gpu_limit <= 8:
+        raise ValueError("UAI_GPU_SLOTS must be between 1 and 8")
     limits, peaks = engine_limits(), model_peaks()
     margin = float(os.getenv("UAI_VRAM_MARGIN", "0.15"))
     if (not 0.05 <= margin <= 0.5 or any(not 1 <= count <= 16 for count in limits.values())
@@ -66,8 +70,10 @@ async def main_async(command_name):
         pair = tuple(sorted(os.getenv("UAI_CONCURRENT_PAIR", "ocr,stt").split(","))) if mode in {"concurrent", "adaptive"} else ()
         if pair and (len(set(pair)) != 2 or not set(pair) <= set(enabled)):
             raise ValueError("Invalid benchmark pair")
-    else:
+    elif mode in {"concurrent", "adaptive"}:
         pair = gate_pair(mode, pins, peaks)
+    else:
+        pair = ()
     if pair or flag("UAI_BENCHMARK_ONLY"):
         gpu = command(["nvidia-smi", "--id=0", "--query-gpu=name", "--format=csv,noheader"],
                       capture=True, timeout=5).decode().strip()
@@ -83,7 +89,10 @@ async def main_async(command_name):
     scratch.mkdir(parents=True, exist_ok=True)
     os.environ["UAI_SCRATCH"] = str(scratch)
     redis = Redis.from_url(settings.redis_url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2)
-    s3 = S3Store(settings)
+    store_settings = settings
+    if mode == "parallel":
+        store_settings = replace(settings, concurrency=max(settings.concurrency, gpu_limit + 2))
+    s3 = S3Store(store_settings)
     try:
         enrollment = None
         if flag("UAI_ENABLE_VOICE_CLONE"):
@@ -112,7 +121,7 @@ async def main_async(command_name):
             pipeline = Pipeline(queue, storage, MediaCache(Path(temp), storage, capacity),
                                 Voices(redis, s3, settings), Translation(), pins)
             scheduler = Scheduler(mode, models, BatchController(limits, mode == "adaptive"), peaks, pair, scratch,
-                                  margin=margin, minimum_disk=capacity,
+                                  margin=margin, minimum_disk=capacity, gpu_limit=gpu_limit,
                                   minimum_ram=int(os.getenv("UAI_MIN_RAM_MIB", "1024"))*1024**2,
                                   quantum=float(os.getenv("UAI_PHASE_QUANTUM", "60")),
                                   max_wait=float(os.getenv("UAI_MAX_WAIT", "120")))

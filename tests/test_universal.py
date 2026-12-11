@@ -25,7 +25,7 @@ from universal.lifecycle import Model, ModelError, State
 from universal.media import MediaCache, probe, video_ocr_geometry
 from universal.pipeline import Pipeline, YIELD, text_box
 from universal.queue import Candidate, Queue
-from universal.scheduler import BatchController, Scheduler
+from universal.scheduler import BatchController, Resources, Scheduler
 from universal.storage import IntegrityError, Storage
 from universal.supervisor import Supervisor
 from universal.voice import Voices
@@ -356,7 +356,6 @@ async def test_scheduler_fairness_oom_and_eviction(tmp_path, monkeypatch):
     scheduler.oom("ocr")
     assert scheduler.batch("ocr") == 2
     assert Supervisor.classify(ModelError("cuda_oom")) == ("cuda_oom", True)
-    from universal.scheduler import Resources
 
     class Idle:
         process = object()
@@ -472,6 +471,106 @@ async def test_concurrent_requires_explicit_qualified_evidence(monkeypatch):
     assert gate_pair("adaptive", pins, model_peaks()) == ()
     with pytest.raises(ValueError, match="qualification"):
         gate_pair("concurrent", pins, model_peaks())
+
+
+async def test_parallel_admission_reserves_memory_and_backs_off_after_oom(tmp_path, monkeypatch):
+    models = {kind: Model(kind, "pin") for kind in ("tts", "stt", "ocr")}
+    scheduler = Scheduler("parallel", models, BatchController(dict.fromkeys(models, 2), False),
+                          model_peaks(), (), tmp_path, minimum_disk=0, minimum_ram=0)
+    stats = Resources(15000, 7000, 8000, 20, 10**9, 10**9, 10**9, 15)
+    monkeypatch.setattr("universal.scheduler.sample", lambda _: stats)
+    active = {"tts": object()}
+
+    assert await scheduler.assign("tts", active) is None  # First copy is still cold.
+    await scheduler.refresh()
+    models["tts"].state = State.RUNNING
+    models["tts"].loaded_at = scheduler.sampled_at
+    assert await scheduler.assign("tts", active) is None  # Sample predates the warm copy.
+    stats = Resources(15000, 9000, 6000, 20, 10**9, 10**9, 10**9, 15)
+    scheduler.sampled_at = 0
+    assert await scheduler.assign("tts", active) is None  # Less than 4000 MiB + margin.
+
+    stats = Resources(15000, 4000, 11000, 20, 10**9, 10**9, 10**9, 15)
+    scheduler.sampled_at = 0
+    assert await scheduler.assign("tts", active) == "tts:2"
+    models["stt"].state = State.RUNNING
+    active["stt"] = object()
+    # 4000 + 5000 + 4500 MiB exceeds the configured capacity even with free VRAM.
+    assert await scheduler.assign("ocr", active) is None
+    assert await scheduler.assign("tts", active, primary_only=True) is None
+
+    scheduler.oom("tts")
+    assert scheduler.parallel_limit == 1
+    assert scheduler.batch("tts") == 1
+    assert await scheduler.assign("ocr", {"tts": object()}) is None
+    scheduler.cooldown_until = 0
+    assert await scheduler.assign("ocr", {"tts": object()}) == "ocr"
+
+
+async def test_parallel_supervisor_runs_same_engine_jobs_with_independent_leases(redis_url, tmp_path, monkeypatch):
+    package = tmp_path / "universal"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "engine_child.py").write_text(
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "print(json.dumps({'ready': True}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    job_id = json.loads(line)['job']\n"
+        "    Path(job_id).write_text(str(os.getpid()), encoding='ascii')\n"
+        "    while not Path('finish').exists(): time.sleep(.01)\n"
+        "    print(json.dumps({'result': {'key': 'result/' + job_id + '.mp3'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    total = 15000
+    monkeypatch.setattr("universal.scheduler.sample",
+                        lambda _: Resources(total, 0, total, 0, 10**9, 10**9, 10**9, 0))
+    started = asyncio.Queue()
+    finish = tmp_path / "finish"
+    processed = set()
+
+    async def synthesize(claim, model, batch):
+        job_id = claim.job["id"]
+        assert job_id not in processed
+        processed.add(job_id)
+        await model.load()
+        await started.put(job_id)
+        return await model.run({"job": job_id})
+
+    async with Redis.from_url(redis_url, decode_responses=True) as redis:
+        queue = Queue(redis)
+        jobs = set()
+        for index in range(4):
+            result, job_id = await queue.submit(TENANT, f"parallel-tts-{index}", spec("tts", "audio"))
+            assert result == "created"
+            jobs.add(job_id)
+        scheduler = Scheduler("parallel", {"tts": Model("tts", "pin")}, BatchController({"tts": 2}, False),
+                              model_peaks(), (), tmp_path, minimum_disk=0, minimum_ram=0)
+        supervisor = Supervisor(queue, scheduler, SimpleNamespace(execute=synthesize),
+                                heartbeat_ms=100, lease_ms=1000)
+        stop = asyncio.Event()
+        runner = asyncio.create_task(supervisor.run(stop))
+        try:
+            async with asyncio.timeout(8):
+                wave = [await started.get() for _ in range(3)]
+                while not all((tmp_path / job_id).exists() for job_id in wave):
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(1.05)  # Outlive the initial lease while all three are active.
+                assert len({(tmp_path / job_id).read_text(encoding="ascii") for job_id in wave}) == 3
+                assert started.empty()
+                states = [(await queue.status(job_id, TENANT))[1]["tts"]["state"] for job_id in jobs]
+                assert sorted(states) == ["READY", "RUNNING", "RUNNING", "RUNNING"]
+                finish.touch()
+                while {(await queue.status(job_id, TENANT))[0]["state"] for job_id in jobs} != {"SUCCEEDED"}:
+                    await asyncio.sleep(0.05)
+            assert processed == jobs
+            assert supervisor.metrics["gpu_slots_peak"] == 3
+            assert supervisor.metrics["lease_lost"] == 0
+        finally:
+            finish.touch()
+            stop.set()
+            await asyncio.wait_for(runner, 5)
 
 
 async def test_opt_in_acl_scopes_video_worker_and_legacy_worker(redis_url):

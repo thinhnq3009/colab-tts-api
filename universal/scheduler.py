@@ -56,7 +56,7 @@ class BatchController:
 
 class Scheduler:
     def __init__(self, mode, models, batches, peaks, pair, directory, *, margin=0.15,
-                 quantum=60, max_wait=120, minimum_ram=1<<30, minimum_disk=2<<30):
+                 quantum=60, max_wait=120, minimum_ram=1<<30, minimum_disk=2<<30, gpu_limit=3):
         self.mode, self.models, self.batches = mode, models, batches
         self.peaks, self.pair, self.directory = peaks, pair, directory
         self.margin, self.quantum, self.max_wait = margin, quantum, max_wait
@@ -64,8 +64,20 @@ class Scheduler:
         self.phase, self.phase_since, self.sequential_job = None, 0, None
         self.resources, self.sampled_at = None, 0
         self.cooldown_until = 0
+        self.gpu_limit = gpu_limit
+        self.replicas = {f"{kind}:{index}": model.replica()
+                         for kind, model in models.items() for index in range(2, gpu_limit + 1)
+                         if mode == "parallel"}
         self.phase_rates = {}
         self.concurrent_rates = {}
+
+    @property
+    def gpu_slots(self):
+        return {**self.models, **self.replicas}
+
+    @property
+    def parallel_limit(self):
+        return 1 if time.monotonic() < self.cooldown_until else self.gpu_limit
 
     async def refresh(self):
         now = time.monotonic()
@@ -78,7 +90,7 @@ class Scheduler:
         age = time.time() * 1000
         ordered = sorted(candidates, key=lambda c: (c.queued_at - 5000*c.priority, c.kind, c.job_id))
         cpu = [c for c in ordered if c.kind in CPU and c.kind not in busy]
-        gpu = [c for c in ordered if c.kind in self.models and c.kind not in busy]
+        gpu = [c for c in ordered if c.kind in self.models and (self.mode == "parallel" or c.kind not in busy)]
         if self.mode == "sequential":
             if busy:
                 return []
@@ -92,6 +104,9 @@ class Scheduler:
         for kinds in ({"prepare", "render"}, {"join", "translate"}):
             if not set(busy).intersection(kinds):
                 selected_cpu.extend([c for c in cpu if c.kind in kinds][:1])
+        if self.mode == "parallel":
+            active = self.gpu_slots.keys() & busy.keys()
+            return selected_cpu + (gpu if len(active) < self.parallel_limit else [])
         active_gpu = set(busy).intersection(GPU)
         pair_enabled = bool(self.pair and time.monotonic() >= self.cooldown_until)
         if active_gpu:
@@ -107,6 +122,57 @@ class Scheduler:
                 and time.monotonic() - self.phase_since < self.quantum):
             oldest = same_phase
         return [*selected_cpu, oldest]
+
+    async def assign(self, kind, busy, *, primary_only=False):
+        if self.mode != "parallel" or kind not in self.models:
+            return kind if await self.reserve(kind, busy) else None
+
+        slots = self.gpu_slots
+        active = slots.keys() & busy.keys()
+        limit = self.parallel_limit
+        if len(active) >= limit:
+            return None
+
+        def peak(slot):
+            return self.peaks[slots[slot].kind]
+
+        def ready(slot):
+            model = slots[slot]
+            return (model.state in {State.READY, State.IDLE, State.RUNNING}
+                    and (model.process is None or model.process.returncode is None))
+
+        available = [slot for slot, model in slots.items() if slot not in active and model.kind == kind
+                     and (not primary_only or slot == kind)]
+        if not available:
+            return None
+        chosen = next((slot for slot in available if ready(slot)), available[0])
+        # A single cold start at a time bounds the host RAM spike and serializes cache writes.
+        if not ready(chosen) and any(not ready(slot) for slot in active):
+            return None
+
+        stats = await self.refresh()
+        if stats.disk_free < self.minimum_disk:
+            return None
+        safety = stats.total * self.margin
+        if sum(map(peak, active | {chosen})) + safety > stats.total:
+            return None
+        # A sample taken before warm-up may omit some or all of a child's allocation.
+        active_reserve = sum(peak(slot) for slot in active if not ready(slot)
+                             or slots[slot].loaded_at >= self.sampled_at)
+        needed = safety + active_reserve + (0 if ready(chosen) else peak(chosen))
+
+        idle = [slot for slot, model in slots.items()
+                if slot not in active and slot != chosen and model.process is not None]
+        for slot in idle:
+            if limit != 1 and stats.free >= needed and stats.ram_free >= self.minimum_ram:
+                break
+            await slots[slot].close()
+            self.sampled_at = 0
+            stats = await self.refresh()
+        if (len(active) >= self.parallel_limit or stats.free < needed
+                or stats.ram_free < self.minimum_ram or stats.disk_free < self.minimum_disk):
+            return None
+        return chosen
 
     async def reserve(self, kind, busy):
         stats = await self.refresh()
@@ -147,7 +213,7 @@ class Scheduler:
 
     def oom(self, kind):
         self.batches.oom(kind)
-        if self.mode == "adaptive":
+        if self.mode in {"adaptive", "parallel"}:
             self.cooldown_until = time.monotonic() + 300
         self.sampled_at = 0
 
@@ -175,4 +241,4 @@ class Scheduler:
             self.batches.success(kind, stats.free > (self.margin + 0.15) * stats.total)
 
     async def close(self):
-        await asyncio.gather(*(model.close() for model in self.models.values()))
+        await asyncio.gather(*(model.close() for model in self.gpu_slots.values()))
