@@ -132,7 +132,7 @@ end
 if op == 'upload_budget' then
     local key = p .. 'upload:' .. id .. ':' .. math.floor(now/60000)
     local used = tonumber(redis.call('GET', key) or '0')
-    if used >= 16 then return false end
+    if used >= 80 then return false end
     redis.call('SET', key, used+1, 'PX', 60000)
     return true
 end
