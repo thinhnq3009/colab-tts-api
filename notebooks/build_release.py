@@ -44,10 +44,9 @@ def build(output: Path):
             package.extractall(SOURCE_DIR)
         print("Worker release SHA-256", worker_release)
     ''').splitlines(keepends=True)
-    # Keep session credentials out of Drive and saved notebook outputs. Each
     # Read credentials from a file uploaded to the current runtime.
     notebook["cells"][4]["source"] = ["## Runtime staging credentials\n",
-        "Chạy ô dưới và chọn worker-session.json từ máy khi Colab hỏi. Dùng lại cùng file cho các runtime mới tới ngày hết hạn. Mo-TTS.cmd → 1 cấp file STS ngắn hạn khi cần."]
+        "Chạy ô dưới và chọn worker-session.json từ máy. Nếu hộp chọn file gặp lỗi, upload file trong tab Files của Colab vào /content rồi chạy lại ô này. Dùng lại cùng file cho các runtime mới tới ngày hết hạn."]
     notebook["cells"][5]["source"] = textwrap.dedent('''\
         import json, os
         from datetime import datetime, timezone
@@ -56,20 +55,39 @@ def build(output: Path):
 
         session_file = Path("/content/worker-session.json")
         def read_worker_session():
+            limit = 64 * 1024
             if session_file.is_file():
-                data = session_file.read_bytes()
+                with session_file.open("rb") as handle:
+                    data = handle.read(limit + 1)
                 session_file.unlink()
             else:
                 from google.colab import files
                 with TemporaryDirectory() as folder:
-                    uploaded = files.upload(target_dir=folder)
+                    previous_dir = os.getcwd()
+                    try:
+                        os.chdir(folder)
+                        uploaded = files.upload()
+                    finally:
+                        os.chdir(previous_dir)
                     if len(uploaded) != 1:
                         raise ValueError("Chọn một file worker-session.json rồi chạy lại ô này.")
                     data, = uploaded.values()
-            session = json.loads(data)
-            expiry = datetime.fromisoformat(session["Expiration"].replace("Z", "+00:00"))
+            if len(data) > limit:
+                raise ValueError("File session phải nhỏ hơn hoặc bằng 64 KiB.")
+            try:
+                session = json.loads(data)
+            except (UnicodeError, json.JSONDecodeError):
+                raise ValueError("Chọn file session JSON hợp lệ.") from None
+            if not isinstance(session, dict):
+                raise ValueError("File session phải chứa một object JSON.")
+            try:
+                expiry = datetime.fromisoformat(session["Expiration"].replace("Z", "+00:00"))
+                if expiry.tzinfo is None:
+                    raise ValueError()
+            except (KeyError, TypeError, AttributeError, ValueError):
+                raise ValueError("Expiration phải là ngày giờ ISO-8601 có múi giờ.") from None
             if expiry <= datetime.now(timezone.utc):
-                raise ValueError("File đã hết hạn. Chọn file còn hạn hoặc dùng Mo-TTS.cmd → 1 để lấy phiên STS.")
+                raise ValueError(f"File session đã hết hạn lúc {expiry.isoformat()}. Chọn file còn hạn.")
             return session
 
         session = read_worker_session()
