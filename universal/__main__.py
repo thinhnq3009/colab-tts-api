@@ -17,7 +17,7 @@ from worker.voice_enrollment import VoiceEnrollment
 from shared.voice_registry import VoiceRegistry
 from shared.voices import compatibility
 
-from .config import engine_limits, flag, gate_pair, model_peaks, revisions
+from .config import cpu_runtime, engine_limits, flag, gate_pair, model_peaks, revisions
 from .lifecycle import Model
 from .media import MediaCache, blocking, command
 from .pipeline import Pipeline
@@ -52,10 +52,12 @@ async def main_async(command_name):
             finally:
                 await model.close()
         return
-    mode = os.getenv("SCHEDULER_MODE", "parallel")
+    if cpu_runtime() and flag("UAI_BENCHMARK_ONLY"):
+        raise ValueError("The T4 benchmark requires a GPU")
+    mode = "sequential" if cpu_runtime() else os.getenv("SCHEDULER_MODE", "parallel")
     if mode not in {"sequential", "phase", "parallel", "concurrent", "adaptive"}:
         raise ValueError("Invalid SCHEDULER_MODE")
-    gpu_limit = int(os.getenv("UAI_GPU_SLOTS", "3"))
+    gpu_limit = 1 if cpu_runtime() else int(os.getenv("UAI_GPU_SLOTS", "3"))
     if not 1 <= gpu_limit <= 8:
         raise ValueError("UAI_GPU_SLOTS must be between 1 and 8")
     limits, peaks = engine_limits(), model_peaks()
@@ -96,8 +98,9 @@ async def main_async(command_name):
     try:
         enrollment = None
         if flag("UAI_ENABLE_VOICE_CLONE"):
-            if "tts" not in models or settings.model_device == "cpu" or flag("UAI_BENCHMARK_ONLY"):
-                raise ValueError("Batch voice enrollment requires the CUDA TTS engine outside benchmarks")
+            if ("tts" not in models or flag("UAI_BENCHMARK_ONLY")
+                    or (settings.model_device == "cpu" and not settings.universal_cpu)):
+                raise ValueError("Batch voice enrollment requires a Universal TTS engine outside benchmarks")
             registry = VoiceRegistry(redis, settings.namespace)
             await registry.setup(pins["tts"])
             infer = partial(enroll_with_model, models["tts"], settings.clone_timeout_ms / 1_000)

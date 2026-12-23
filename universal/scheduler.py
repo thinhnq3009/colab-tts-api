@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import psutil
 
+from .config import cpu_runtime
 from .media import blocking, command
 from .queue import CPU, GPU
 from .lifecycle import State
@@ -26,6 +27,10 @@ class Resources:
 
 
 def sample(directory):
+    if cpu_runtime():
+        ram = psutil.virtual_memory()
+        return Resources(0, 0, 0, 0, ram.available, ram.used,
+                         shutil.disk_usage(directory).free, psutil.cpu_percent())
     data = command(["nvidia-smi", "--id=0",
                     "--query-gpu=memory.total,memory.used,memory.free,utilization.gpu",
                     "--format=csv,noheader,nounits"], capture=True, timeout=5)
@@ -175,6 +180,19 @@ class Scheduler:
         return chosen
 
     async def reserve(self, kind, busy):
+        if cpu_runtime():
+            if busy:
+                return False
+            # Free the previous engine before checking RAM for the next cold start.
+            for other, model in self.models.items():
+                if other != kind and model.process is not None:
+                    await model.close()
+                    self.sampled_at = 0
+            stats = await self.refresh()
+            needed = self.minimum_ram
+            if kind in self.models and self.models[kind].process is None:
+                needed += self.peaks[kind] * 1024**2
+            return stats.disk_free >= self.minimum_disk and stats.ram_free >= needed
         stats = await self.refresh()
         if stats.disk_free < self.minimum_disk or stats.ram_free < self.minimum_ram:
             return False

@@ -11,6 +11,7 @@ from redis.exceptions import RedisError
 from worker.model import EngineUnavailable
 from worker.storage import UploadError
 
+from .config import cpu_runtime
 from .lifecycle import ModelError, State
 from .pipeline import LeaseLost, YIELD
 from .queue import CPU, NAMESPACE, Candidate, encode
@@ -51,7 +52,8 @@ class Supervisor:
             warm.append("voice_clone")
         if self.enrollment and primary_tts.state == State.LOADING:
             loading.append("voice_clone")
-        data = {"mode": self.scheduler.mode, "configured": configured, "warm": warm, "loading": loading,
+        data = {"device": "cpu" if cpu_runtime() else "cuda",
+                "mode": self.scheduler.mode, "configured": configured, "warm": warm, "loading": loading,
                 "resources": vars(stats) if stats else {}, "counters": dict(self.metrics),
                 "model_seconds": dict(self.samples), "uptime_seconds": time.monotonic() - self.started}
         data["model_loading_seconds"] = {kind: sum(model.loading_seconds for model in slots.values() if model.kind == kind)
@@ -107,7 +109,7 @@ class Supervisor:
         try:
             await self.enrollment.process(claim)
         except EngineUnavailable as error:
-            if isinstance(error.__cause__, ModelError) and str(error.__cause__) == "cuda_oom":
+            if isinstance(error.__cause__, ModelError) and str(error.__cause__) in {"cpu_oom", "cuda_oom"}:
                 self.metrics["oom"] += 1
                 self.scheduler.oom("tts")
             self.metrics["voice_clone_engine_error"] += 1
@@ -188,7 +190,7 @@ class Supervisor:
             raise
         except Exception as error:
             code, retry = self.classify(error)
-            if code == "cuda_oom":
+            if code in {"cpu_oom", "cuda_oom"}:
                 self.metrics["oom"] += 1
                 self.scheduler.oom(kind)
             try:
@@ -244,7 +246,8 @@ class Supervisor:
                 active = {other for other, task in self.busy.items() if other in slots and not task.done()}
                 if active:
                     self.overlapping.update(active | {slot})
-                self.metrics["gpu_slots_peak"] = max(self.metrics["gpu_slots_peak"], len(active) + 1)
+                peak = "cpu_slots_peak" if cpu_runtime() else "gpu_slots_peak"
+                self.metrics[peak] = max(self.metrics[peak], len(active) + 1)
             self.busy[slot] = asyncio.create_task(work)
 
     async def run(self, stop):

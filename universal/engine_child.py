@@ -6,7 +6,7 @@ import sys
 import wave
 from pathlib import Path
 
-from .config import DEFAULT_ASR_REPO
+from .config import DEFAULT_ASR_REPO, cpu_runtime, qwen_options
 from .model_cache import ModelCache
 
 
@@ -18,7 +18,8 @@ class PaddleEngine:
             text_detection_model_name="PP-OCRv5_server_det", text_detection_model_dir=str(det),
             text_recognition_model_name="PP-OCRv5_server_rec", text_recognition_model_dir=str(rec),
             use_doc_orientation_classify=False, use_doc_unwarping=False,
-            use_textline_orientation=False, text_recognition_batch_size=1, device="gpu:0",
+            use_textline_orientation=False, text_recognition_batch_size=1,
+            device="cpu" if cpu_runtime() else "gpu:0",
         )
 
     def run(self, paths, language):
@@ -48,14 +49,19 @@ class QwenEngine:
         from qwen_asr import Qwen3ASRModel
 
         self.model = Qwen3ASRModel.from_pretrained(
-            str(root), dtype=torch.float16, device_map="cuda:0", attn_implementation="sdpa",
+            str(root), **qwen_options(torch),
             max_inference_batch_size=int(os.getenv("UAI_STT_BATCH", "2")), max_new_tokens=256,
         )
 
-    def run(self, paths, language):
+    def run(self, paths, language, window=None):
         languages = {"vi": "Vietnamese", "zh": "Chinese", "en": "English", "ja": "Japanese",
                      "ko": "Korean", "fr": "French", "es": "Spanish", "de": "German"}
         hint = None if language in {None, "auto"} else languages.get(language, language)
+        if window is not None:
+            from .long_audio import ChineseSpeech
+            if not hasattr(self, "speech"):
+                self.speech = ChineseSpeech(self.model, ModelCache())
+            return self.speech.run(paths[0], language=hint, **window)
         return [{"text": row.text, "language": row.language}
                 for row in self.model.transcribe(audio=paths, language=hint)]
 
@@ -73,10 +79,15 @@ class TTSEngine:
         from worker.model import CODEC_REPO, MODEL_FILES, _VieNeuModel
 
         settings = WorkerSettings.from_env()
-        if settings.model_device == "cpu":
-            raise ValueError("Universal TTS requires the CUDA model")
-        cache.hf(settings.model, settings.model_revision, MODEL_FILES)
-        cache.hf(CODEC_REPO, settings.codec_revision, ["*.json", "*.py", "*.safetensors"])
+        if settings.universal_cpu:
+            from worker.onnx_assets import prepare
+            os.environ["VIENEU_ONNX_CACHE"] = str(cache.local / "hf")
+            prepare(cache)
+        else:
+            if settings.model_device == "cpu":
+                raise ValueError("Use UAI_DEVICE=cpu for Universal CPU inference")
+            cache.hf(settings.model, settings.model_revision, MODEL_FILES)
+            cache.hf(CODEC_REPO, settings.codec_revision, ["*.json", "*.py", "*.safetensors"])
         os.environ["HF_HUB_CACHE"] = str(cache.local / "hf")
         os.environ["HF_HUB_OFFLINE"] = "1"
         # huggingface_hub can already be imported by cache preparation.
@@ -149,7 +160,8 @@ def main():
         except Exception as error:
             marker = re.sub(r"[^a-z]", "", (str(error) + " " + type(error).__name__).lower())
             oom = "outofmemory" in marker or "resourceexhausted" in marker
-            reply({"error": "cuda_oom" if oom else "engine_failure"})
+            oom_code = "cpu_oom" if cpu_runtime() else "cuda_oom"
+            reply({"error": oom_code if oom else "engine_failure"})
 
 
 if __name__ == "__main__":

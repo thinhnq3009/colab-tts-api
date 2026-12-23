@@ -30,7 +30,7 @@ def pinned_model(cache: Path, model: str, revision: str) -> Path:
     return Path(path)
 
 
-def prepare() -> None:
+def prepare(model_cache=None) -> None:
     from huggingface_hub import snapshot_download
 
     cache = cache_dir()
@@ -39,15 +39,18 @@ def prepare() -> None:
     if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision.lower()):
         raise ValueError("VIENEU_REVISION must be an immutable Git commit")
     revision = revision.lower()
-    model_path = Path(snapshot_download(
-        model, revision=revision, cache_dir=cache,
-        allow_patterns=[f"{ONNX_MODEL_SUBDIR}/*", "voices_v3_turbo.json", "speaker_encoder.onnx", "denoiser.onnx"],
-    ))
+
+    def snapshot(repo, pin, files):
+        if model_cache is not None:
+            return model_cache.hf(repo, pin, list(files))
+        return Path(snapshot_download(repo, revision=pin, cache_dir=cache, allow_patterns=files))
+
+    model_path = snapshot(model, revision, [
+        f"{ONNX_MODEL_SUBDIR}/*", "voices_v3_turbo.json", "speaker_encoder.onnx", "denoiser.onnx",
+    ])
     if not (model_path / ONNX_MODEL_SUBDIR / "vieneu_backbone_shared.data").is_file():
         raise RuntimeError("Pinned model does not have the FP32 ONNX export")
-    codec_path = Path(snapshot_download(
-        ONNX_CODEC_REPO, revision=ONNX_CODEC_REVISION, cache_dir=cache, allow_patterns=ONNX_CODEC_FILES,
-    ))
+    codec_path = snapshot(ONNX_CODEC_REPO, ONNX_CODEC_REVISION, ONNX_CODEC_FILES)
     if not all((codec_path / name).is_file() for name in ONNX_CODEC_FILES):
         raise RuntimeError("Pinned ONNX codec files are missing")
 

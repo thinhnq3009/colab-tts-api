@@ -108,7 +108,7 @@ class _VieNeuModel:
 
     def synthesize(self, text: str, voice: str | VoiceProfile) -> np.ndarray:
         if not isinstance(voice, str):
-            if self.settings.model_device == "cpu":
+            if self.settings.model_device == "cpu" and not self.settings.universal_cpu:
                 raise ValueError("Voice cloning requires CUDA")
             validate_profile(voice)
         return self.model.infer(
@@ -118,7 +118,7 @@ class _VieNeuModel:
         )
 
     def enroll_reference(self, path: Path, denoise: bool) -> VoiceProfile:
-        if self.settings.model_device == "cpu":
+        if self.settings.model_device == "cpu" and not self.settings.universal_cpu:
             raise ValueError("Voice cloning requires CUDA")
         # The SDK normally writes its trimmed WAV in a shared cache directory.
         # Route this intermediate into the caller's private job directory, which

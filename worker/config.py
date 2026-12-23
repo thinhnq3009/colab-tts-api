@@ -56,6 +56,7 @@ class WorkerSettings:
     inference_timeout_ms: int = 30_000
     model_shutdown_ms: int = 2_000
     model_device: str = "cuda"
+    universal_cpu: bool = False
     onnx_threads: int = 2
     warmup_text: str = "Xin chào các bạn!"
     enable_enrollment: bool = False
@@ -96,7 +97,16 @@ class WorkerSettings:
         voice_role = self.enable_clone_playback or self.enable_enrollment or self.enable_voice_cleanup
         if voice_role and (audio_path.startswith(voice_path) or voice_path.startswith(audio_path)):
             raise ValueError("Voice storage prefix overlaps playback audio")
-        if self.model_device == "cpu":
+        if self.universal_cpu:
+            # Universal uses the same logical voice contract on both devices.
+            # Only the pinned FP32 export may serve this contract.
+            if (self.model_device != "cpu" or self.model != DEFAULT_MODEL
+                    or self.model_revision != DEFAULT_MODEL_REVISION
+                    or self.runtime_revision != DEFAULT_RUNTIME_REVISION
+                    or self.codec_revision != DEFAULT_CODEC_REVISION
+                    or self.voice_profile_version != "vi-presets-v1"):
+                raise ValueError("Universal CPU requires the pinned VieNeu model and voice profile")
+        elif self.model_device == "cpu":
             if self.enable_enrollment or self.enable_clone_playback:
                 raise ValueError("Voice cloning requires a compatible CUDA worker")
             if not self.namespace.endswith(":cpu") or not self.prefix.endswith("/audio/cpu"):
@@ -161,6 +171,7 @@ class WorkerSettings:
             for alias in ("f", "m", "en", "enm")
             if (name := os.getenv(f"TTS_PRESET_{alias.upper()}", DEFAULT_VOICES.get(alias, "")).strip())
         }
+        universal_cpu = os.getenv("UAI_DEVICE") == "cpu" and flag("UAI_WORKER_ENABLED")
         return cls(
             redis_url=os.getenv("REDIS_URL", ""),
             bucket=os.getenv("S3_BUCKET", ""),
@@ -198,7 +209,8 @@ class WorkerSettings:
             model_startup_ms=integer("VIENEU_STARTUP_TIMEOUT_MS", defaults.model_startup_ms),
             inference_timeout_ms=integer("VIENEU_INFERENCE_TIMEOUT_MS", defaults.inference_timeout_ms),
             model_shutdown_ms=integer("VIENEU_SHUTDOWN_TIMEOUT_MS", defaults.model_shutdown_ms),
-            model_device=os.getenv("VIENEU_DEVICE", defaults.model_device),
+            model_device="cpu" if universal_cpu else os.getenv("VIENEU_DEVICE", defaults.model_device),
+            universal_cpu=universal_cpu,
             onnx_threads=integer("VIENEU_ONNX_THREADS", defaults.onnx_threads),
             warmup_text=os.getenv("VIENEU_WARMUP_TEXT", defaults.warmup_text),
             enable_enrollment=flag("TTS_WORKER_ENABLE_ENROLLMENT"),
