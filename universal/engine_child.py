@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import traceback
 import wave
 from pathlib import Path
 
@@ -73,25 +74,13 @@ class QwenEngine:
         self.run([str(audio)], None)
 
 
-class ReviewModel:
-    def __init__(self, settings):
-        from worker.model import _VieNeuModel
-        from .review import PRESET
-        self.settings = settings
-        self.model = _VieNeuModel._load_cuda(settings, os.environ["UAI_REVIEW_MODEL"])
-        self.sample_rate = self.model.sample_rate
-        if PRESET not in dict(self.model.list_preset_voices()).values():
-            self.model.close()
-            raise RuntimeError("Missing review preset")
-
-    def synthesize(self, text, voice):
-        return self.model.infer(text, voice=voice, temperature=0.75, use_ref_codes=False,
-                                max_new_frames=self.settings.max_new_frames,
-                                max_chars=self.settings.max_chunk_chars)
+class RequestError(ValueError):
+    """Only explicit, isolated validation failures may keep the child alive."""
 
 
 class TTSEngine:
-    review_model = None
+    custom_slug = None
+    custom_model = None
 
     def __init__(self, cache):
         from worker.config import WorkerSettings
@@ -116,34 +105,73 @@ class TTSEngine:
         self.model = _VieNeuModel(settings)
         self.settings = settings
 
-    def run(self, cues, voice, profile=None, pitch=1.06, encoder_revision=None):
-        import numpy as np
-        from worker.audio import encode_mp3
-        from worker.profile_cache import deserialize_profile
-
+    def custom(self, slug):
+        from worker.model import _VieNeuModel
         from . import review
-        model = self.model
-        if profile:
-            voice = deserialize_profile(Path(profile).read_bytes())
-        elif voice == review.SLUG:
-            if not review.enabled():
-                raise ValueError("review_model_unavailable")
-            if self.review_model is None:
-                self.review_model = ReviewModel(self.settings)
-            model, voice, pitch = self.review_model, review.PRESET, 1.0
-        else:
-            voice = self.settings.voices[voice]
+
+        if self.custom_slug != slug:
+            path = review.model_path(slug)
+            if not path:
+                raise RequestError("voice_unavailable")
+            # Keep the base model for clones, plus at most one merged checkpoint.
+            if self.custom_model is not None:
+                self.custom_model.close()
+                self.custom_slug = self.custom_model = None
+            model = _VieNeuModel._load_cuda(self.settings, path)
+            if review.VOICES[slug]["preset"] not in {key for _, key in model.list_preset_voices()}:
+                model.close()
+                raise RequestError("missing_voice_preset")
+            self.custom_slug, self.custom_model = slug, model
+        return self.custom_model
+
+    def run(self, cues, voice, profile=None, pitch=1.06, encoder_revision=None, standalone=False):
+        import numpy as np
+        from worker.audio import AudioError, encode_mp3
+        from worker.profile_cache import deserialize_profile
+        from . import review
+
         if encoder_revision is not None and encoder_revision != self.settings.encoder_revision:
-            raise ValueError("encoder_revision_unavailable")
+            raise RequestError("encoder_revision_unavailable")
+        custom = None
+        if profile:
+            try:
+                voice = deserialize_profile(Path(profile).read_bytes())
+            except ValueError as error:
+                raise RequestError("invalid_voice_profile") from error
+        elif voice in review.VOICES:
+            custom = self.custom(voice)
+            info = review.VOICES[voice]
+            pitch = info["pitch"]
+        elif voice in self.settings.voices:
+            voice = self.settings.voices[voice]
+        else:
+            raise RequestError("voice_unavailable")
+
         samples = []
         for cue in cues:
-            waveform = model.synthesize(cue["text"], voice)
-            if not np.isfinite(waveform).all():
-                raise ValueError("invalid_tts_waveform")
-            encode_mp3(waveform, model.sample_rate, Path(cue["path"]), speed=1, gain=1,
-                       pitch=pitch, timeout_ms=self.settings.ffmpeg_timeout_ms,
-                       max_seconds=45, max_bytes=2 * 1024 * 1024)
-            samples.append(round(1000 * len(waveform) / model.sample_rate))
+            if not cue["text"].strip():
+                raise RequestError("empty_tts_input")
+            if custom is not None:
+                waveform = custom.infer(cue["text"], voice=info["preset"], temperature=info["temperature"],
+                                        use_ref_codes=False, max_new_frames=self.settings.max_new_frames,
+                                        max_chars=self.settings.max_chunk_chars)
+                rate = custom.sample_rate
+            else:
+                waveform = self.model.synthesize(cue["text"], voice)
+                rate = self.model.sample_rate
+            if not np.isfinite(waveform).all() or not np.any(waveform):
+                raise RequestError("invalid_tts_waveform")
+            # The 45s limit is for individual video cues, not standalone /v1/tts.
+            limit = self.settings.max_audio_seconds if standalone else 45
+            if len(waveform) > rate * limit:
+                raise RequestError("tts_audio_too_long")
+            try:
+                encode_mp3(waveform, rate, Path(cue["path"]), speed=1, gain=1, pitch=pitch,
+                           timeout_ms=self.settings.ffmpeg_timeout_ms, max_seconds=limit,
+                           max_bytes=self.settings.max_audio_bytes if standalone else 2 * 1024 * 1024)
+            except AudioError as error:
+                raise RequestError("tts_encode_failed") from error
+            samples.append(round(1000 * len(waveform) / rate))
         return samples
 
     def warm(self, path):
@@ -155,6 +183,14 @@ class TTSEngine:
         profile = self.model.enroll_reference(Path(reference), denoise)
         Path(destination).write_bytes(serialize_profile(profile))
         return True
+
+
+def failure(error, code, fatal):
+    # No input text, exception messages, locals or absolute paths on the wire.
+    cause = error.__cause__ if error.__cause__ and error.__cause__.__traceback__ else error
+    frame = traceback.extract_tb(cause.__traceback__)[-1]
+    return {"error": code, "fatal": fatal, "exception": type(cause).__name__,
+            "location": f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"}
 
 
 def main():
@@ -180,15 +216,18 @@ def main():
             reply({"ready": True})
             for line in sys.stdin:
                 request = json.loads(line)
-                if kind == "tts" and "enroll" in request:
-                    reply({"result": engine.enroll(**request["enroll"])})
-                else:
-                    reply({"result": engine.run(**request)})
+                try:
+                    if kind == "tts" and "enroll" in request:
+                        reply({"result": engine.enroll(**request["enroll"])})
+                    else:
+                        reply({"result": engine.run(**request)})
+                except RequestError as error:
+                    reply(failure(error, str(error), False))
         except Exception as error:
             marker = re.sub(r"[^a-z]", "", (str(error) + " " + type(error).__name__).lower())
             oom = "outofmemory" in marker or "resourceexhausted" in marker
             oom_code = "cpu_oom" if cpu_runtime() else "cuda_oom"
-            reply({"error": oom_code if oom else "engine_failure"})
+            reply(failure(error, oom_code if oom else "engine_failure", True))
 
 
 if __name__ == "__main__":

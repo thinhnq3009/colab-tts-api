@@ -17,6 +17,10 @@ class ModelError(RuntimeError):
     pass
 
 
+class RequestRejected(ModelError):
+    """A complete error reply was received and the subprocess can be reused."""
+
+
 class State(StrEnum):
     CACHED = "CACHED"
     LOADING = "LOADING"
@@ -47,6 +51,12 @@ class Model:
             raise ModelError("engine_disconnected")
         result = json.loads(line)
         if "error" in result:
+            fatal = result.get("fatal") is not False
+            LOG.warning("model_error engine=%s pid=%s code=%s fatal=%s exception=%s location=%s",
+                        self.kind, self.process.pid, result["error"], fatal,
+                        result.get("exception", "unknown"), result.get("location", "unknown"))
+            if not fatal:
+                raise RequestRejected(result["error"])
             raise ModelError(result["error"])
         return result
 
@@ -99,6 +109,9 @@ class Model:
             LOG.info("model_inference engine=%s batch=%d seconds=%.3f", self.kind,
                      len(request.get("paths", request.get("cues", []))), time.monotonic() - started)
             return result
+        except RequestRejected:
+            self.state = State.IDLE
+            raise
         except BaseException:
             await self.close()
             raise

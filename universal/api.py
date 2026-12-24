@@ -313,7 +313,7 @@ def router(settings, auth):
         return None
 
     def tts_options(voice):
-        pitch = 1.0 if voice["id"] == review.SLUG else settings.pitch
+        pitch = review.VOICES.get(voice["id"], {}).get("pitch", settings.pitch)
         return {"pitch": pitch, "encoder_revision": settings.encoder_revision}
 
     @api.post("/video/jobs", tags=["Video"], status_code=202, summary="Submit a video processing job",
@@ -447,10 +447,10 @@ def router(settings, auth):
 
     async def snapshot_voice(state, tenant, voice):
         voice = voice or settings.default_voice
-        if voice == review.SLUG:
-            if not settings.review_enabled or not review.available(await state.video_queue.workers()):
+        if voice in review.VOICES:
+            if not settings.allows_batch_voice(voice) or not review.available(await state.video_queue.workers(), voice):
                 raise HTTPException(422, "voice_unavailable")
-            return {"id": review.SLUG, "model": review.SHA256}
+            return {"id": voice, "model": review.VOICES[voice]["sha256"]}
         if CLONE_ID.fullmatch(voice):
             if not settings.voice_clone_enabled:
                 raise HTTPException(422, "voice_unavailable")

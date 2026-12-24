@@ -53,6 +53,7 @@ class Claim:
 class Queue:
     def __init__(self, redis):
         self.redis = redis
+        self.voice_models = {}  # Only checkpoints that passed local synthesis.
         self.script = redis.register_script(SCRIPT)
 
     async def run(self, *args):
@@ -97,7 +98,9 @@ class Queue:
     async def ready(self, kinds=KINDS, limit=16):
         async with self.redis.pipeline(transaction=False) as pipe:
             for kind in kinds:
-                pipe.zrange(f"{NAMESPACE}ready:{kind}", 0, limit-1, withscores=True)
+                # At most 32 active jobs. Unsupported voices must not hide later eligible jobs.
+                count = max(limit, 32) if kind == "tts" else limit
+                pipe.zrange(f"{NAMESPACE}ready:{kind}", 0, count-1, withscores=True)
             rows = await pipe.execute()
         items = [(item.split(":")[0], kind, int(at))
                  for kind, row in zip(kinds, rows) for item, at in row]
@@ -111,13 +114,20 @@ class Queue:
         from . import review
         specs = {job: json.loads(raw)["spec"] for job, raw in zip(jobs, meta) if raw}
         result = []
+        tts_count = 0
         for job, kind, at in items:
             if job not in specs:
                 continue
             spec = specs[job]
-            if kind == "tts" and (spec.get("voice") or {}).get("id") == review.SLUG:
-                if not review.enabled() or spec["voice"].get("model") != review.SHA256:
+            voice = spec.get("voice") or {}
+            slug = voice.get("id")
+            if kind == "tts" and ("model" in voice or slug in review.VOICES):
+                if slug not in self.voice_models or self.voice_models[slug] != voice.get("model"):
                     continue
+            if kind == "tts":
+                if tts_count >= limit:
+                    continue
+                tts_count += 1
             result.append(Candidate(job, kind, at, spec.get("priority", 0)))
         return result
 

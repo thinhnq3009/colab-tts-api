@@ -1,34 +1,56 @@
-"""Pinned, batch-only VieNeu checkpoint 51. Only the bootstrap process needs S3."""
+"""Batch-only merged VieNeu checkpoints. Only the bootstrap process needs S3."""
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
 
-SLUG = "huyen-review"
-PRESET = "Giọng Review"
-SHA256 = "4135a182accc5fcf3c5fa1f6a8c438090f9b90702a6780f81ad6278f40213403"
-KEY = "tts/lora/review/20261224-0923/review-merged.zip"
+from shared.voices import PRESETS, LEGACY_PRESETS
 
 
-def enabled():
-    return os.getenv("UAI_DEVICE") == "cuda" and bool(os.getenv("UAI_REVIEW_MODEL"))
+def read_catalog(path):
+    voices = json.loads(path.read_text(encoding="utf-8"))
+    for slug, info in voices.items():
+        if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", slug) or slug.startswith("clone-")
+                or slug in PRESETS or slug in LEGACY_PRESETS or slug in {"en", "enm"}
+                or not re.fullmatch("[0-9a-f]{64}", info["sha256"])
+                or not info["key"].endswith(".zip") or not info["preset"] or not info["name"]
+                or not 0.5 <= info["pitch"] <= 2 or not 0 < info["temperature"] <= 2):
+            raise ValueError(f"Invalid fine-tuned voice: {slug}")
+    return voices
 
 
-def available(workers):
-    # Older workers don't filter the shared TTS queue.
+VOICES = read_catalog(Path(__file__).with_name("voices.json"))
+SLUG = "huyen-review"  # Also supported by the previous batch protocol.
+
+
+def model_path(slug):
+    if os.getenv("UAI_DEVICE") != "cuda":
+        return None
+    if root := os.getenv("UAI_VOICE_DIR"):
+        path = Path(root) / slug
+        return str(path) if path.is_dir() else None
+    return os.getenv("UAI_REVIEW_MODEL") if slug == SLUG else None
+
+
+def available(workers, slug=SLUG):
     pool = [w for w in workers.values() if "tts" in w.get("configured", ())]
-    return (all("review_model" in w for w in pool)
-            and any(w.get("review_model") == SHA256 for w in pool))
+    # Older workers must not pick up requests for unfamiliar checkpoints.
+    if not all("voice_models" in w or (slug == SLUG and "review_model" in w) for w in pool):
+        return False
+    return any(w.get("voice_models", {SLUG: w.get("review_model")}).get(slug) == VOICES[slug]["sha256"]
+               for w in pool)
 
 
-def prepare(drive, destination):
+def prepare(drive, destination, slug=SLUG):
+    info = VOICES[slug]
     import boto3
     drive.mkdir(parents=True, exist_ok=True)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    archive = drive / "review-merged.zip"
+    archive = drive / Path(info["key"]).name
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         local = Path(tmp) / "review.zip"
         if archive.is_file():
@@ -36,10 +58,10 @@ def prepare(drive, destination):
         else:
             client = boto3.client("s3", region_name=os.getenv("S3_REGION"),
                                   endpoint_url=os.getenv("S3_ENDPOINT_URL") or None)
-            client.download_file(os.environ["S3_BUCKET"], KEY, str(local))
+            client.download_file(os.environ["S3_BUCKET"], info["key"], str(local))
         with local.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != SHA256:
-                raise ValueError("Wrong review-merged.zip checksum")
+            if hashlib.file_digest(stream, "sha256").hexdigest() != info["sha256"]:
+                raise ValueError("Wrong model archive checksum")
         if not archive.exists():
             with tempfile.NamedTemporaryFile(dir=drive, delete=False) as f:
                 staged = Path(f.name)
@@ -51,7 +73,7 @@ def prepare(drive, destination):
         model = Path(tmp) / "model"
         with zipfile.ZipFile(local) as z:
             z.extractall(model)
-        voice = json.loads((model / "voices_v3_turbo.json").read_text())["presets"][PRESET]
+        voice = json.loads((model / "voices_v3_turbo.json").read_text())["presets"][info["preset"]]
         if len(voice["speaker_emb"]) != 192 or not (model / "update/model.safetensors").is_file():
             raise ValueError("Invalid review model")
         # Transformers 5 exported a generic fast tokenizer. The pinned 4.57
@@ -60,10 +82,17 @@ def prepare(drive, destination):
         tokenizer = json.loads(config.read_text())
         if tokenizer.get("tokenizer_class") == "TokenizersBackend":
             tokenizer["tokenizer_class"] = "PreTrainedTokenizerFast"
-            tokenizer["additional_special_tokens"] = tokenizer.pop("extra_special_tokens")
+            tokenizer["additional_special_tokens"] = tokenizer.pop("extra_special_tokens", tokenizer.get("additional_special_tokens", []))
             config.write_text(json.dumps(tokenizer))
         model.rename(destination)
 
 
 if __name__ == "__main__":
-    prepare(Path(os.environ["UAI_DRIVE_CACHE"]) / "huyen-review", Path(os.environ["UAI_REVIEW_MODEL"]))
+    for slug in VOICES:
+        if slug == SLUG and os.getenv("UAI_SKIP_REVIEW") == "1":
+            continue
+        try:
+            prepare(Path(os.environ["UAI_DRIVE_CACHE"]) / slug, Path(os.environ["UAI_VOICE_DIR"]) / slug, slug)
+            print(f"Checkpoint verified: {slug}")
+        except Exception as exc:
+            print(f"Checkpoint unavailable: {slug} ({type(exc).__name__}). Check S3, cache and SHA-256.")

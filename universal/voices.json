@@ -1,0 +1,10 @@
+{
+  "huyen-review": {
+    "name": "Huyền Review",
+    "key": "tts/lora/review/20261224-0923/review-merged.zip",
+    "sha256": "4135a182accc5fcf3c5fa1f6a8c438090f9b90702a6780f81ad6278f40213403",
+    "preset": "Giọng Review",
+    "temperature": 0.75,
+    "pitch": 1.0
+  }
+}

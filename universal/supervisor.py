@@ -12,7 +12,7 @@ from worker.model import EngineUnavailable
 from worker.storage import UploadError
 
 from .config import cpu_runtime
-from .lifecycle import ModelError, State
+from .lifecycle import ModelError, RequestRejected, State
 from .pipeline import LeaseLost, YIELD
 from .queue import CPU, NAMESPACE, Candidate, encode
 from .storage import IntegrityError
@@ -53,7 +53,8 @@ class Supervisor:
         if self.enrollment and primary_tts.state == State.LOADING:
             loading.append("voice_clone")
         from . import review
-        data = {"review_model": review.SHA256 if review.enabled() else "",
+        voices = self.queue.voice_models or {}
+        data = {"review_model": voices.get(review.SLUG, ""), "voice_models": voices,
                 "device": "cpu" if cpu_runtime() else "cuda",
                 "mode": self.scheduler.mode, "configured": configured, "warm": warm, "loading": loading,
                 "resources": vars(stats) if stats else {}, "counters": dict(self.metrics),
@@ -124,6 +125,8 @@ class Supervisor:
 
     @staticmethod
     def classify(error):
+        if isinstance(error, RequestRejected):
+            return str(error), False
         if isinstance(error, ModelError):
             return str(error), True
         if isinstance(error, TimeoutError):
@@ -200,7 +203,10 @@ class Supervisor:
                     self.metrics["retryable_errors" if retry else "permanent_errors"] += 1
             except RedisError:
                 self.metrics["redis_errors"] += 1
-            LOG.warning("stage_error job=%s engine=%s code=%s", claim.job["id"], kind, code)
+            voice = (claim.job["spec"].get("voice") or {}).get("id")
+            LOG.warning("stage_error job=%s engine=%s code=%s slot=%s voice=%s attempt=%s retryable=%s",
+                        claim.job["id"], kind, code, slot, "clone" if voice and voice.startswith("clone-") else voice,
+                        claim.stage.get("attempts"), retry)
         finally:
             for task in (run, renew):
                 if not task.done():

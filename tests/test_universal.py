@@ -525,40 +525,41 @@ async def test_concurrent_requires_explicit_qualified_evidence(monkeypatch):
 
 
 async def test_parallel_admission_reserves_memory_and_backs_off_after_oom(tmp_path, monkeypatch):
-    models = {kind: Model(kind, "pin") for kind in ("tts", "stt", "ocr")}
+    models = {kind: Model(kind, "pin") for kind in ("stt", "tts", "ocr")}
     scheduler = Scheduler("parallel", models, BatchController(dict.fromkeys(models, 2), False),
-                          model_peaks(), (), tmp_path, minimum_disk=0, minimum_ram=0)
+                          {"stt": 4000, "tts": 5000, "ocr": 4500}, (), tmp_path, minimum_disk=0, minimum_ram=0)
     stats = Resources(15000, 7000, 8000, 20, 10**9, 10**9, 10**9, 15)
     monkeypatch.setattr("universal.scheduler.sample", lambda _: stats)
-    active = {"tts": object()}
+    active = {"stt": object()}
 
-    assert await scheduler.assign("tts", active) is None  # First copy is still cold.
+    assert await scheduler.assign("stt", active) is None  # First copy is still cold.
     await scheduler.refresh()
-    models["tts"].state = State.RUNNING
-    models["tts"].loaded_at = scheduler.sampled_at
-    assert await scheduler.assign("tts", active) is None  # Sample predates the warm copy.
+    models["stt"].state = State.RUNNING
+    models["stt"].loaded_at = scheduler.sampled_at
+    assert await scheduler.assign("stt", active) is None  # Sample predates the warm copy.
     stats = Resources(15000, 9000, 6000, 20, 10**9, 10**9, 10**9, 15)
     scheduler.sampled_at = 0
-    assert await scheduler.assign("tts", active) is None  # Less than 4000 MiB + margin.
+    assert await scheduler.assign("stt", active) is None  # Less than 4000 MiB + margin.
 
     stats = Resources(15000, 4000, 11000, 20, 10**9, 10**9, 10**9, 15)
     scheduler.sampled_at = 0
-    assert await scheduler.assign("tts", active) == "tts:2"
-    models["stt"].state = State.RUNNING
-    active["stt"] = object()
+    assert await scheduler.assign("stt", active) == "stt:2"
+    models["tts"].state = State.RUNNING
+    active["tts"] = object()
+    assert await scheduler.assign("tts", active) is None  # No second TTS process.
     # 4000 + 5000 + 4500 MiB exceeds the configured capacity even with free VRAM.
     assert await scheduler.assign("ocr", active) is None
-    assert await scheduler.assign("tts", active, primary_only=True) is None
+    assert await scheduler.assign("stt", active, primary_only=True) is None
 
-    scheduler.oom("tts")
+    scheduler.oom("stt")
     assert scheduler.parallel_limit == 1
-    assert scheduler.batch("tts") == 1
-    assert await scheduler.assign("ocr", {"tts": object()}) is None
+    assert scheduler.batch("stt") == 1
+    assert await scheduler.assign("ocr", {"stt": object()}) is None
     scheduler.cooldown_until = 0
-    assert await scheduler.assign("ocr", {"tts": object()}) == "ocr"
+    assert await scheduler.assign("ocr", {"stt": object()}) == "ocr"
 
 
-async def test_parallel_supervisor_runs_same_engine_jobs_with_independent_leases(redis_url, tmp_path, monkeypatch):
+async def test_parallel_supervisor_serializes_tts_and_renews_leases(redis_url, tmp_path, monkeypatch):
     package = tmp_path / "universal"
     package.mkdir()
     (package / "__init__.py").touch()
@@ -604,19 +605,19 @@ async def test_parallel_supervisor_runs_same_engine_jobs_with_independent_leases
         runner = asyncio.create_task(supervisor.run(stop))
         try:
             async with asyncio.timeout(8):
-                wave = [await started.get() for _ in range(3)]
-                while not all((tmp_path / job_id).exists() for job_id in wave):
+                first = await started.get()
+                while not (tmp_path / first).exists():
                     await asyncio.sleep(0.05)
-                await asyncio.sleep(1.05)  # Outlive the initial lease while all three are active.
-                assert len({(tmp_path / job_id).read_text(encoding="ascii") for job_id in wave}) == 3
+                await asyncio.sleep(1.05)  # Outlive the initial lease while the first job is active.
                 assert started.empty()
                 states = [(await queue.status(job_id, TENANT))[1]["tts"]["state"] for job_id in jobs]
-                assert sorted(states) == ["READY", "RUNNING", "RUNNING", "RUNNING"]
+                assert sorted(states) == ["READY", "READY", "READY", "RUNNING"]
                 finish.touch()
                 while {(await queue.status(job_id, TENANT))[0]["state"] for job_id in jobs} != {"SUCCEEDED"}:
                     await asyncio.sleep(0.05)
             assert processed == jobs
-            assert supervisor.metrics["gpu_slots_peak"] == 3
+            assert supervisor.metrics["gpu_slots_peak"] == 1
+            assert len({(tmp_path / job_id).read_text(encoding="ascii") for job_id in jobs}) == 1
             assert supervisor.metrics["lease_lost"] == 0
         finally:
             finish.touch()

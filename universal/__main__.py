@@ -17,8 +17,9 @@ from worker.voice_enrollment import VoiceEnrollment
 from shared.voice_registry import VoiceRegistry
 from shared.voices import compatibility
 
+from . import review
 from .config import cpu_runtime, engine_limits, flag, gate_pair, model_peaks, revisions
-from .lifecycle import Model
+from .lifecycle import Model, ModelError
 from .media import MediaCache, blocking, command
 from .pipeline import Pipeline
 from .queue import GPU, NAMESPACE, Queue
@@ -42,6 +43,29 @@ def configuration():
     return settings, pins, enabled
 
 
+async def verify_voices(model, scratch, *, strict=False):
+    verified = {}
+    for slug, info in review.VOICES.items():
+        if not review.model_path(slug):
+            continue
+        with TemporaryDirectory(dir=scratch) as folder:
+            target = Path(folder) / "probe.mp3"
+            try:
+                durations = await model.run({"voice": slug, "standalone": True,
+                                             "cues": [{"text": "Xin chào, đây là bản thử giọng.", "path": str(target)}]})
+                if len(durations) != 1 or durations[0] <= 0 or not target.stat().st_size:
+                    raise ModelError("invalid_probe")
+            except (ModelError, TimeoutError, OSError) as error:
+                LOG.warning("voice_probe_failed voice=%s code=%s", slug,
+                            str(error) if isinstance(error, ModelError) else type(error).__name__)
+                if strict:
+                    raise
+                continue
+            LOG.info("voice_probe_ok voice=%s duration_ms=%s", slug, durations[0])
+            verified[slug] = info["sha256"]
+    return verified
+
+
 async def main_async(command_name):
     settings, pins, enabled = configuration()
     if command_name == "smoke":
@@ -49,6 +73,8 @@ async def main_async(command_name):
             model = Model(kind, pins[kind])
             try:
                 await model.load()
+                if kind == "tts":
+                    await verify_voices(model, os.getenv("UAI_SCRATCH"), strict=True)
             finally:
                 await model.close()
         return
@@ -120,6 +146,8 @@ async def main_async(command_name):
         with TemporaryDirectory(prefix="media-", dir=scratch) as temp:
             capacity = int(os.getenv("UAI_MIN_DISK_MIB", "2048")) * 1024**2
             queue = Queue(redis)
+            if "tts" in models:
+                queue.voice_models = await verify_voices(models["tts"], scratch)
             storage = Storage(s3.client, s3.bucket)
             pipeline = Pipeline(queue, storage, MediaCache(Path(temp), storage, capacity),
                                 Voices(redis, s3, settings), Translation(), pins)

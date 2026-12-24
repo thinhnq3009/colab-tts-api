@@ -247,7 +247,8 @@ class Pipeline:
             raise LeaseLost()
         await self.voices.check(claim)
         options = claim.job["spec"].get("tts_options", {})
-        lengths = await model.run({"cues": items, "voice": voice, "profile": profile, **options})
+        lengths = await model.run({"cues": items, "voice": voice, "profile": profile, **options,
+                                   "standalone": claim.job["spec"]["output"] == "audio"})
         if len(lengths) != len(items):
             raise ValueError("tts_output_count")
         return lengths
