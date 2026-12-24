@@ -70,10 +70,9 @@ class Scheduler:
         self.resources, self.sampled_at = None, 0
         self.cooldown_until = 0
         self.gpu_limit = gpu_limit
-        # TTS and voice enrollment share one process, including the merged voice.
         self.replicas = {f"{kind}:{index}": model.replica()
                          for kind, model in models.items() for index in range(2, gpu_limit + 1)
-                         if mode == "parallel" and kind != "tts"}
+                         if mode == "parallel"}
         self.phase_rates = {}
         self.concurrent_rates = {}
 

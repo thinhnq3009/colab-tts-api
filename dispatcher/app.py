@@ -227,13 +227,11 @@ def create_app(
             preset = LEGACY_PRESETS.get(alias)
             if preset not in settings.enabled_voices:
                 voices.append({"name": PRESETS.get(preset, alias), "slug": alias})
-        if settings.universal_video_enabled and request.url.path.endswith("/v1/voices"):
+        if settings.universal_video_enabled and request.url.path.endswith("/v1/voices") and settings.review_enabled:
             from universal import review
             try:
-                workers = await request.app.state.video_queue.workers()
-                for slug, info in review.VOICES.items():
-                    if settings.allows_batch_voice(slug) and review.available(workers, slug):
-                        voices.append({"name": info["name"], "slug": slug})
+                if review.available(await request.app.state.video_queue.workers()):
+                    voices.append({"name": "Huyền Review", "slug": review.SLUG})
             except (RedisError, OSError, TimeoutError):
                 pass  # Built-in presets remain available when worker status is unknown.
         if not settings.voice_clone_enabled:
