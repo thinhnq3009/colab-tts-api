@@ -8,6 +8,14 @@ On CPU, Batch runs one stage at a time with batch size 1. It unloads the previou
 
 Set `RUN_SMOKE = True` for a Batch startup check of each enabled engine. Check `device` in `worker_metrics`. The benchmark section requires a T4.
 
+## Huyền Review on Batch T4
+
+Use `"voice": "huyen-review"` in `POST /v1/tts` or a dubbed video job. This selects the merged VieNeu v3 Turbo checkpoint 51 with its own Giọng Review embedding, temperature 0.75 and pitch 1.0. The default voice, Ngọc Huyền, cloned voices and Live remain unchanged.
+
+1. Deploy the updated dispatcher. Include `huyen-review` when using an explicit `TTS_ENABLED_VOICES` list. The default wildcard includes it.
+2. Restart all Batch TTS workers on the new code. Leave `ENABLE_HUYEN_REVIEW` enabled on at least one T4. Its session needs `s3:GetObject` for `tts/lora/review/20261224-0923/review-merged.zip` in the session bucket on first use. Alternatively, put the same ZIP in `MyDrive/uai-model-cache/huyen-review/`. The notebook checks SHA-256 before extracting on the local SSD. The model subprocess receives the local path without S3 credentials.
+3. Check `GET /v1/voices`. The slug appears when a T4 advertises the pinned model and all TTS workers understand the routing flag. Older workers must drain before enabling this voice. CPU workers skip review synthesis. If the model is unavailable, new review requests return HTTP 422 and other voices remain usable.
+
 ## Staging setup
 
 1. Use a new staging configuration with Redis 8 and private S3. For a new Linux Compose project, `deploy/init_runtime.py --enable-universal-video` generates an opt-in dispatcher config and a separate `video-worker.env`. The video account has write access to `uai:v1:*` and read access to the legacy voice registry. Existing playback and enrollment accounts keep their original ACLs. The video namespace is fixed, so a Redis instance should serve one Universal environment.

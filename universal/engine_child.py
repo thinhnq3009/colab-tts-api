@@ -73,7 +73,26 @@ class QwenEngine:
         self.run([str(audio)], None)
 
 
+class ReviewModel:
+    def __init__(self, settings):
+        from worker.model import _VieNeuModel
+        from .review import PRESET
+        self.settings = settings
+        self.model = _VieNeuModel._load_cuda(settings, os.environ["UAI_REVIEW_MODEL"])
+        self.sample_rate = self.model.sample_rate
+        if PRESET not in dict(self.model.list_preset_voices()).values():
+            self.model.close()
+            raise RuntimeError("Missing review preset")
+
+    def synthesize(self, text, voice):
+        return self.model.infer(text, voice=voice, temperature=0.75, use_ref_codes=False,
+                                max_new_frames=self.settings.max_new_frames,
+                                max_chars=self.settings.max_chunk_chars)
+
+
 class TTSEngine:
+    review_model = None
+
     def __init__(self, cache):
         from worker.config import WorkerSettings
         from worker.model import CODEC_REPO, MODEL_FILES, _VieNeuModel
@@ -102,21 +121,29 @@ class TTSEngine:
         from worker.audio import encode_mp3
         from worker.profile_cache import deserialize_profile
 
+        from . import review
+        model = self.model
         if profile:
             voice = deserialize_profile(Path(profile).read_bytes())
+        elif voice == review.SLUG:
+            if not review.enabled():
+                raise ValueError("review_model_unavailable")
+            if self.review_model is None:
+                self.review_model = ReviewModel(self.settings)
+            model, voice, pitch = self.review_model, review.PRESET, 1.0
         else:
             voice = self.settings.voices[voice]
         if encoder_revision is not None and encoder_revision != self.settings.encoder_revision:
             raise ValueError("encoder_revision_unavailable")
         samples = []
         for cue in cues:
-            waveform = self.model.synthesize(cue["text"], voice)
+            waveform = model.synthesize(cue["text"], voice)
             if not np.isfinite(waveform).all():
                 raise ValueError("invalid_tts_waveform")
-            encode_mp3(waveform, self.model.sample_rate, Path(cue["path"]), speed=1, gain=1,
+            encode_mp3(waveform, model.sample_rate, Path(cue["path"]), speed=1, gain=1,
                        pitch=pitch, timeout_ms=self.settings.ffmpeg_timeout_ms,
                        max_seconds=45, max_bytes=2 * 1024 * 1024)
-            samples.append(round(1000 * len(waveform) / self.model.sample_rate))
+            samples.append(round(1000 * len(waveform) / model.sample_rate))
         return samples
 
     def warm(self, path):

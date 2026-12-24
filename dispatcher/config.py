@@ -89,6 +89,7 @@ class Settings:
     voice_resource_per_tenant_cap: int = 128
     voice_create_per_minute: int = 16
     universal_video_enabled: bool = False
+    review_enabled: bool = True
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[-_A-Za-z0-9:.]{1,128}", self.namespace):
@@ -144,6 +145,7 @@ class Settings:
         voice = os.getenv("TTS_DEFAULT_VOICE") or os.getenv("TTS_VOICE") or defaults.default_voice
         pitch = os.getenv("TTS_PITCH", str(defaults.pitch))
         enabled = os.getenv("TTS_ENABLED_VOICES", "*")
+        selected = frozenset(v.strip() for v in enabled.split(",") if v.strip())
         return cls(
             redis_url=os.getenv("REDIS_URL", defaults.redis_url),
             namespace=os.getenv("REDIS_NAMESPACE", defaults.namespace),
@@ -169,8 +171,8 @@ class Settings:
             subscriber_reconnect_ms=_integer("TTS_SUBSCRIBER_RECONNECT_MS", defaults.subscriber_reconnect_ms),
             retry_after_seconds=_integer("TTS_RETRY_AFTER_SECONDS", defaults.retry_after_seconds),
             default_voice=LEGACY_VOICES.get(voice, voice),
-            enabled_voices=(defaults.enabled_voices if enabled.strip() == "*" else
-                            frozenset(alias.strip() for alias in enabled.split(",") if alias.strip())),
+            review_enabled=enabled.strip() == "*" or "huyen-review" in selected,
+            enabled_voices=defaults.enabled_voices if enabled.strip() == "*" else selected - {"huyen-review"},
             model=os.getenv("VIENEU_MODEL", defaults.model),
             model_revision=os.getenv("VIENEU_REVISION", defaults.model_revision),
             runtime_revision=os.getenv("VIENEU_RUNTIME_REVISION", defaults.runtime_revision),

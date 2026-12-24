@@ -12,6 +12,7 @@ from redis.exceptions import RedisError
 from dispatcher.config import LEGACY_VOICES
 from shared.voices import CLONE_ID, LEGACY_PRESETS, VoiceRef
 
+from . import review
 from .config import MAX_BYTES, revisions
 from .queue import encode, graph
 from .storage import IntegrityError, Storage
@@ -45,6 +46,8 @@ AUDIO_EXAMPLE = {"sha256": "b" * 64, "size": 82040, "content_type": "audio/mpeg"
 TTS_EXAMPLES = {
     "preset": {"summary": "Preset Ngọc Huyền",
                "value": {"text": "Xin chào, đây là bài kiểm tra TTS.", "voice": "ngoc-huyen"}},
+    "review": {"summary": "Huyền Review (T4)",
+               "value": {"text": "Cánh cửa vừa mở, cả căn phòng bỗng tối đen.", "voice": review.SLUG}},
     "clone": {"summary": "Ready cloned voice",
               "value": {"text": "Xin chào, đây là giọng đã tạo.", "voice": "clone-00000000-0000-0000-0000-000000000001"}},
 }
@@ -290,7 +293,7 @@ def router(settings, auth):
             spec["voice"] = await snapshot_voice(state, tenant, body.voice)
         except RedisError:
             raise HTTPException(503, "queue_unavailable") from None
-        spec["tts_options"] = tts_options()
+        spec["tts_options"] = tts_options(spec["voice"])
         storage = Storage(state.video_s3.client, settings.bucket)
         try:
             spec["text_ref"] = await state.video_s3._run(storage.put_input, media_key(tenant, sha), payload, sha)
@@ -309,8 +312,9 @@ def router(settings, auth):
             raise HTTPException(409, "conflict")
         return None
 
-    def tts_options():
-        return {"pitch": settings.pitch, "encoder_revision": settings.encoder_revision}
+    def tts_options(voice):
+        pitch = 1.0 if voice["id"] == review.SLUG else settings.pitch
+        return {"pitch": pitch, "encoder_revision": settings.encoder_revision}
 
     @api.post("/video/jobs", tags=["Video"], status_code=202, summary="Submit a video processing job",
               description=UPLOAD_THEN_SUBMIT, response_model=JobReceipt, responses=JOB_ERRORS)
@@ -341,7 +345,7 @@ def router(settings, auth):
         try:
             spec["voice"] = await snapshot_voice(state, tenant, body.voice) if body.output == "video" else None
             if body.output == "video":
-                spec["tts_options"] = tts_options()
+                spec["tts_options"] = tts_options(spec["voice"])
         except RedisError:
             raise HTTPException(503, "queue_unavailable") from None
         return await submit_job(state, tenant, idem, spec, digest)
@@ -443,6 +447,10 @@ def router(settings, auth):
 
     async def snapshot_voice(state, tenant, voice):
         voice = voice or settings.default_voice
+        if voice == review.SLUG:
+            if not settings.review_enabled or not review.available(await state.video_queue.workers()):
+                raise HTTPException(422, "voice_unavailable")
+            return {"id": review.SLUG, "model": review.SHA256}
         if CLONE_ID.fullmatch(voice):
             if not settings.voice_clone_enabled:
                 raise HTTPException(422, "voice_unavailable")

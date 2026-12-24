@@ -74,7 +74,7 @@ class _VieNeuModel:
         )
 
     @staticmethod
-    def _load_cuda(settings: WorkerSettings):
+    def _load_cuda(settings: WorkerSettings, model_path=None):
         import torch
         from huggingface_hub import snapshot_download
         from vieneu import Vieneu
@@ -83,7 +83,7 @@ class _VieNeuModel:
         if not torch.cuda.is_available():
             raise RuntimeError("A CUDA runtime is required for this VieNeu model configuration")
         transformers_logging.set_verbosity_error()
-        model_path = snapshot_download(
+        model_path = model_path or snapshot_download(
             settings.model, revision=settings.model_revision, allow_patterns=MODEL_FILES,
         )
         codec_path = snapshot_download(

@@ -108,8 +108,18 @@ class Queue:
             for job in jobs:
                 pipe.hget(f"{NAMESPACE}job:{job}", "meta")
             meta = await pipe.execute()
-        priorities = {job: json.loads(raw)["spec"].get("priority", 0) for job, raw in zip(jobs, meta) if raw}
-        return [Candidate(job, kind, at, priorities[job]) for job, kind, at in items if job in priorities]
+        from . import review
+        specs = {job: json.loads(raw)["spec"] for job, raw in zip(jobs, meta) if raw}
+        result = []
+        for job, kind, at in items:
+            if job not in specs:
+                continue
+            spec = specs[job]
+            if kind == "tts" and (spec.get("voice") or {}).get("id") == review.SLUG:
+                if not review.enabled() or spec["voice"].get("model") != review.SHA256:
+                    continue
+            result.append(Candidate(job, kind, at, spec.get("priority", 0)))
+        return result
 
     async def claim(self, candidate, owner, lease_ms):
         result = await self.run("claim", candidate.job_id, candidate.kind, uuid4().hex, owner, lease_ms)

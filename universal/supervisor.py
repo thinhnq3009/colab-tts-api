@@ -52,7 +52,9 @@ class Supervisor:
             warm.append("voice_clone")
         if self.enrollment and primary_tts.state == State.LOADING:
             loading.append("voice_clone")
-        data = {"device": "cpu" if cpu_runtime() else "cuda",
+        from . import review
+        data = {"review_model": review.SHA256 if review.enabled() else "",
+                "device": "cpu" if cpu_runtime() else "cuda",
                 "mode": self.scheduler.mode, "configured": configured, "warm": warm, "loading": loading,
                 "resources": vars(stats) if stats else {}, "counters": dict(self.metrics),
                 "model_seconds": dict(self.samples), "uptime_seconds": time.monotonic() - self.started}
