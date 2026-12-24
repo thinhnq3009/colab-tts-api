@@ -14,7 +14,17 @@ LOG = logging.getLogger(__name__)
 
 
 class ModelError(RuntimeError):
-    pass
+    def __init__(self, code, *, pid=None):
+        super().__init__(code)
+        self.pid = pid
+
+
+class RequestError(ModelError):
+    """The child replied completely and can accept another request."""
+
+    def __init__(self, code, retry, *, pid):
+        super().__init__(code, pid=pid)
+        self.retry = retry
 
 
 class State(StrEnum):
@@ -44,10 +54,16 @@ class Model:
     async def receive(self):
         line = await self.process.stdout.readline()
         if not line:
-            raise ModelError("engine_disconnected")
+            raise ModelError("engine_disconnected", pid=self.process.pid)
         result = json.loads(line)
         if "error" in result:
-            raise ModelError(result["error"])
+            fatal = result.get("fatal") is not False
+            LOG.warning("model_error engine=%s pid=%s code=%s fatal=%s exception=%s location=%s",
+                        self.kind, self.process.pid, result["error"], fatal,
+                        result.get("exception", "unknown"), result.get("location", "unknown"))
+            if not fatal:
+                raise RequestError(result["error"], result.get("retry") is True, pid=self.process.pid)
+            raise ModelError(result["error"], pid=self.process.pid)
         return result
 
     async def load(self):
@@ -99,6 +115,9 @@ class Model:
             LOG.info("model_inference engine=%s batch=%d seconds=%.3f", self.kind,
                      len(request.get("paths", request.get("cues", []))), time.monotonic() - started)
             return result
+        except RequestError:
+            self.state = State.IDLE
+            raise
         except BaseException:
             await self.close()
             raise

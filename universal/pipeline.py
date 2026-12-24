@@ -222,9 +222,12 @@ class Pipeline:
         if claim.job["spec"]["output"] == "audio":
             text_path = await blocking(self.storage.pull, claim.job["spec"]["text_ref"], path / "input.txt")
             audio_path = path / "speech.mp3"
-            _, = await self.synthesize(claim, path, model, [{"text": text_path.read_text(encoding="utf-8"),
-                                                            "path": str(audio_path)}])
-            return await blocking(self.storage.push, claim, audio_path, "speech.mp3", "audio/mpeg")
+            report = await self.synthesize(claim, path, model, [{"text": text_path.read_text(encoding="utf-8"),
+                                                                 "path": str(audio_path)}])
+            result = await blocking(self.storage.push, claim, audio_path, "speech.mp3", "audio/mpeg")
+            if report["parts"] > 1:
+                result["warnings"] = [{"code": "text_split", "parts": report["parts"]}]
+            return result
         cues = await self.read(claim.inputs["translate"], path)
         checkpoints = claim.stage.get("checkpoints", {})
         pending = [row for row in cues if row["id"] not in checkpoints]
@@ -247,7 +250,13 @@ class Pipeline:
             raise LeaseLost()
         await self.voices.check(claim)
         options = claim.job["spec"].get("tts_options", {})
-        lengths = await model.run({"cues": items, "voice": voice, "profile": profile, **options})
+        request = {"cues": items, "voice": voice, "profile": profile, **options}
+        if claim.job["spec"]["output"] == "audio":
+            report = await model.run({**request, "standalone": True})
+            if report.get("error"):
+                raise ValueError(report["error"])
+            return report
+        lengths = await model.run(request)
         if len(lengths) != len(items):
             raise ValueError("tts_output_count")
         return lengths

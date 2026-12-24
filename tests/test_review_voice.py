@@ -101,6 +101,9 @@ async def test_review_batch_only(redis_url, monkeypatch):
             for device in ["cpu", "cuda"]:
                 monkeypatch.setenv("UAI_DEVICE", device)
                 assert (jid in {item.job_id for item in await queue.ready()}) == (device == "cuda")
+            assert await queue.run("cancel", jid, "default")
+            for worker in ("cpu", "gpu"):
+                await queue.release(worker)
 
 
 def test_legacy_worker_blocks_review_and_allowlist(monkeypatch):
@@ -112,3 +115,94 @@ def test_legacy_worker_blocks_review_and_allowlist(monkeypatch):
     monkeypatch.setenv("TTS_ENABLED_VOICES", "f, huyen-review")
     cfg = Settings.from_env()
     assert cfg.review_enabled and cfg.enabled_voices == {"f"}
+
+
+@pytest.mark.asyncio
+async def test_tts_child_recovers_without_reload(tmp_path, monkeypatch, caplog):
+    """Real child protocol and FFmpeg, synthetic waveforms in place of GPU inference."""
+    import sys
+    from pathlib import Path
+
+    from universal.lifecycle import Model, ModelError, RequestError, State
+    from universal.supervisor import Supervisor
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Install FFmpeg and FFprobe to run media tests")
+    launcher = tmp_path / "python-tts"
+    launcher.write_text(f"""#!{sys.executable}
+import sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
+sys.argv = sys.argv[2:]
+import numpy as np
+from universal import engine_child, review, speech
+from worker.config import WorkerSettings
+from worker.model import _VieNeuModel
+
+class Fixture:
+    sample_rate = 24000
+
+    def list_preset_voices(self):
+        return [("Huyền", review.PRESET)]
+
+    def infer(self, text, voice, **options):
+        if text == "fatal":
+            raise RuntimeError("private-input")
+        if text == "oom":
+            raise RuntimeError("CUDA out of memory")
+        if text == "silent":
+            return np.zeros(2400)
+        return np.full(46 * self.sample_rate if text == "long" else 2400, 0.1, dtype=np.float32)
+
+    synthesize = infer
+
+def init(self, cache):
+    self.model = Fixture()
+    self.settings = WorkerSettings(redis_url="redis://localhost", bucket="test")
+
+engine_child.TTSEngine.__init__ = init
+_VieNeuModel._load_cuda = staticmethod(lambda *args: Fixture())
+speech.synthesize_text = lambda model, text, voice: (model.synthesize(text, voice), 2)
+engine_child.main()
+""")
+    launcher.chmod(0o700)
+    monkeypatch.setenv("UAI_TTS_PYTHON", str(launcher))
+    monkeypatch.setenv("UAI_DEVICE", "cuda")
+    for name in ("UAI_LOCAL_CACHE", "UAI_DRIVE_CACHE", "UAI_REVIEW_MODEL"):
+        monkeypatch.setenv(name, str(tmp_path))
+    model = Model("tts", "test", load_timeout=15, inference_timeout=10)
+
+    def request(text, voice=review.SLUG, path="out.mp3", **options):
+        return {"voice": voice, "cues": [{"text": text, "path": str(tmp_path / path)}], **options}
+
+    try:
+        await model.load()
+        pid = model.process.pid
+        (tmp_path / "bad.profile").write_bytes(b"bad")
+        for args, code in [
+            (request("long"), "tts_audio_too_long"),
+            (request("silent"), "invalid_tts_waveform"),
+            (request(" "), "empty_tts_input"),
+            (request("ok", "unknown"), "voice_unavailable"),
+            (request("ok", profile=str(tmp_path / "bad.profile")), "invalid_voice_profile"),
+            (request("ok", encoder_revision="wrong"), "encoder_revision_unavailable"),
+        ]:
+            with pytest.raises(RequestError) as exc:
+                await model.run(args)
+            assert Supervisor.classify(exc.value) == (code, False)
+            assert model.state == State.IDLE
+        with pytest.raises(RequestError) as exc:
+            await model.run(request("ok", path="missing/out.mp3"))
+        assert Supervisor.classify(exc.value) == ("tts_encode_failed", True)
+        assert await model.run(request("long", standalone=True)) == {"parts": 2}
+        assert await model.run(request("ok", "ngoc-huyen")) == [100]
+        assert model.process.pid == pid and model.evictions == 0
+        for count, (text, code) in enumerate([("fatal", "engine_failure"), ("oom", "cuda_oom")], 1):
+            with pytest.raises(ModelError) as exc:
+                await model.run(request(text))
+            assert Supervisor.classify(exc.value) == (code, True)
+            assert model.state == State.EVICTED and model.evictions == count
+            assert await model.run(request("ok")) == [100]
+        assert "private-input" not in caplog.text and "RuntimeError" in caplog.text
+        assert str(tmp_path) not in caplog.text
+    finally:
+        await model.close()

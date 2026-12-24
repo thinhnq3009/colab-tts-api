@@ -153,6 +153,8 @@ class JobStatus(JobReceipt):
     download: str | None = Field(default=None, description="Signed result URL. Present when the result can be downloaded.")
     expires_in: int | None = None
     subtitles: str | None = None
+    warning_count: int | None = None
+    warnings: list[dict] | None = None
     text_regions: str | None = Field(default=None, description="Signed OCR coordinates JSON URL when available.")
 
 
@@ -415,6 +417,9 @@ def router(settings, auth):
                 result["expires_in"] = settings.signed_url_seconds
                 if subtitles:
                     result["subtitles"] = subtitles
+                if output.get("warnings"):
+                    result["warnings"] = output["warnings"]
+                    result["warning_count"] = len(output["warnings"])
                 if text_regions:
                     result["text_regions"] = text_regions
             else:

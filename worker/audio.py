@@ -12,6 +12,10 @@ class AudioError(ValueError):
     """The waveform or encoded media failed validation."""
 
 
+class AudioProcessError(AudioError):
+    """Encoder or filesystem failure. The same input may succeed on retry."""
+
+
 def _tempo_filters(factor: float) -> list[str]:
     filters = []
     while factor < 0.5:
@@ -79,7 +83,9 @@ def encode_mp3(
             or stream["channels"] != 1 or not 0 < duration <= max_seconds
         ):
             raise AudioError("Encoded MP3 format or duration out of range")
-    except (OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
+    except (OSError, subprocess.SubprocessError) as error:
+        raise AudioProcessError("MP3 processing failed") from error
+    except (KeyError, ValueError) as error:
         if isinstance(error, AudioError):
             raise
         raise AudioError("MP3 encoding or validation failed") from None

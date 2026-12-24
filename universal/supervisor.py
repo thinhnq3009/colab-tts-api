@@ -12,7 +12,7 @@ from worker.model import EngineUnavailable
 from worker.storage import UploadError
 
 from .config import cpu_runtime
-from .lifecycle import ModelError, State
+from .lifecycle import ModelError, RequestError, State
 from .pipeline import LeaseLost, YIELD
 from .queue import CPU, NAMESPACE, Candidate, encode
 from .storage import IntegrityError
@@ -124,6 +124,8 @@ class Supervisor:
 
     @staticmethod
     def classify(error):
+        if isinstance(error, RequestError):
+            return str(error), error.retry
         if isinstance(error, ModelError):
             return str(error), True
         if isinstance(error, TimeoutError):
@@ -143,7 +145,7 @@ class Supervisor:
             return "media_processing_failed", False
         if isinstance(error, ValueError) and str(error) in {
             "voice_changed", "revision_unavailable", "translation_not_configured", "missing_required_media_stream",
-            "cue_limit", "no_source_cues",
+            "cue_limit", "no_source_cues", "incomplete_audio",
         }:
             return str(error), False
         return "invalid_stage_output", False
@@ -200,7 +202,10 @@ class Supervisor:
                     self.metrics["retryable_errors" if retry else "permanent_errors"] += 1
             except RedisError:
                 self.metrics["redis_errors"] += 1
-            LOG.warning("stage_error job=%s engine=%s code=%s", claim.job["id"], kind, code)
+            voice = (claim.job["spec"].get("voice") or {}).get("id")
+            LOG.warning("stage_error job=%s engine=%s code=%s slot=%s voice=%s attempt=%s retryable=%s pid=%s",
+                        claim.job["id"], kind, code, slot, "clone" if voice and voice.startswith("clone-") else voice,
+                        claim.stage.get("attempts"), retry, getattr(error, "pid", None))
         finally:
             for task in (run, renew):
                 if not task.done():

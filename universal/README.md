@@ -53,6 +53,10 @@ Use the asynchronous `POST /v1/tts` for batch playback. Poll the job and downloa
 
 Use a tenant bearer token and send `Idempotency-Key` with job submissions. The `/v1/video/*` paths below remain available for video dubbing and hybrid processing.
 
+### Standalone speech
+
+Send one complete speech group as `{"text":"Xin chào anh.","voice":"ngoc-huyen"}` to `POST /v1/tts`. The worker keeps a single natural-speed MP3 and the existing `download` contract. With default VieNeu settings, 256 characters is a soft normalized chunk limit. The decoder also has a phoneme-dependent limit and a maximum of 300 frames (about 24 seconds per chunk). The worker checks the normalized chunks and waveform duration, splits at natural boundaries when necessary and rejoins them in order. A split adds `warnings=[{"code":"text_split","parts":2}]`. An unusable waveform or an unresolved decoder limit can fail with `incomplete_audio`. This heuristic cannot establish that every word was spoken. Check the last words with real preset and cloned voices before rollout. The standalone encoder allows up to 300 seconds and 4 MiB. Live playback and video dubbing retain their existing behavior.
+
 ### Batch voice enrollment rollout
 
 1. Keep the dispatcher voice registry configured with `TTS_VOICE_CLONE_ENABLED=true` and a separate voice admin bearer. Keep its voice S3 configuration and namespace aligned with the batch worker. Existing ready profiles stay in that registry.

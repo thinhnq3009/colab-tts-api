@@ -278,6 +278,8 @@ class FakeModels:
             tone = (np.sin(np.arange(4800)/20) * 0.1).astype("float32")
             await asyncio.to_thread(encode_mp3, tone, 24000, Path(item["path"]), speed=1, gain=1, pitch=1,
                                     timeout_ms=3000, max_seconds=30, max_bytes=1000000)
+        if request.get("standalone"):
+            return {"parts": 2}
         return [200] * len(request["cues"])
 
 
@@ -387,6 +389,7 @@ async def test_standalone_api_jobs(kind, content_type, redis_url, s3, tmp_path, 
             assert done.json()["state"] == "SUCCEEDED" and done.json()["download"]
             if kind == "tts":
                 assert output["key"].endswith("/speech.mp3")
+                assert done.json()["warnings"] == [{"code": "text_split", "parts": 2}]
                 storage.pull(output, tmp_path / "speech.mp3")
             else:
                 assert storage.json(output, tmp_path)[0]["text"] == "hello"
