@@ -54,6 +54,57 @@ async def new_job(queue, key, payload):
     return jid
 
 
+async def test_batch_readiness_tracks_independent_workers(redis_url, s3):
+    settings = Settings(redis_url=redis_url, bucket="universal-test", region="us-east-1",
+                        api_key="local-only", voice_tenant=TENANT, universal_video_enabled=True)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        queue = app.state.video_queue
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            path = "/v1/health/ready"
+            for owner in ("a", "b"):
+                assert await queue.runtime(owner, 45000)
+            await queue.run("advertise", "a", 10000, '{"configured":["tts"],"loading":["tts"]}')
+            await queue.run("advertise", "b", 10000, '{"configured":["tts","ocr"],"warm":["tts"]}')
+            ready = (await client.get(path)).json()
+            assert ready["workers"] == ["a", "b"]
+            assert ready["capabilities"]["tts"]["state"] == "warm"
+            assert ready["capabilities"]["ocr"]["available"]
+            await queue.release("b")
+            ready = (await client.get(path)).json()
+            assert ready["workers"] == ["a"]
+            assert ready["capabilities"]["tts"]["state"] == "loading"
+            await queue.run("advertise", "a", 5, '{"configured":["tts"]}')
+            await asyncio.sleep(.02)
+            assert (await client.get(path)).status_code == 503
+
+
+async def test_batch_workers_share_queue_and_recover_lost_stage(redis_url):
+    async with Redis.from_url(redis_url, decode_responses=True) as redis:
+        queue = Queue(redis)
+        first = await new_job(queue, "first", spec("tts", "mp3"))
+        second = await new_job(queue, "second", spec("tts", "mp3"))
+        assert await queue.runtime("other", 45000)
+        owners = ("test", "other")
+        claims = await asyncio.gather(*(begin(queue, first, "tts", owner, 150) for owner in owners))
+        assert claims.count(None) == 1
+        lost = next(claim for claim in claims if claim)
+        survivor = owners[claims.index(None)]
+        other = await begin(queue, second, "tts", survivor)
+        assert await queue.checkpoint(lost, "part", {"key": "saved"})
+        await queue.release(lost.stage["owner"])
+        assert not await queue.renew(lost, 45000)
+        assert await queue.commit(other, {"key": "second"})
+        await asyncio.sleep(.16)
+        await queue.reconcile()
+        await asyncio.sleep(.01)
+        await queue.reconcile()
+        resumed = await begin(queue, first, "tts", survivor)
+        assert resumed.stage["checkpoints"]["part"]["key"] == "saved"
+        assert not await queue.commit(lost, {"key": "late"})
+        assert await queue.commit(resumed, {"key": "first"})
+
+
 async def test_dependencies_recovery_cancellation(redis_url):
     async with Redis.from_url(redis_url, decode_responses=True) as redis:
         queue = Queue(redis)
@@ -604,6 +655,8 @@ async def test_opt_in_acl_scopes_video_worker_and_legacy_worker(redis_url):
                 assert code == "created"
                 worker = Queue(video)
                 assert await worker.runtime("test", 45000)
+                assert await worker.run("advertise", "test", 10000, '{"configured":["stt"]}')
+                assert "test" in await queue.workers()
                 for kind in ("prepare", "stt", "join", "translate", "tts", "render"):
                     assert any(c.kind == kind for c in await worker.ready())
                     assert await worker.commit(await begin(worker, jid, kind), {"key": kind})

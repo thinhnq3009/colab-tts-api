@@ -264,9 +264,7 @@ class Supervisor:
                     await self.queue.reconcile()
                     now = time.monotonic()
                     if now >= heartbeat_at:
-                        if not await self.queue.runtime(self.owner, self.lease_ms):
-                            await asyncio.sleep(self.interval)
-                            continue
+                        await self.queue.runtime(self.owner, self.lease_ms)
                         heartbeat_at = now + self.interval
                         await self.scheduler.refresh()
                         await self.heartbeat()
@@ -293,7 +291,8 @@ class Supervisor:
                 await asyncio.gather(cleanup, return_exceptions=True)
             if self.busy:
                 async def maintain_lease():
-                    while await self.queue.runtime(self.owner, self.lease_ms):
+                    while True:
+                        await self.queue.runtime(self.owner, self.lease_ms)
                         await asyncio.sleep(self.interval)
 
                 guard = asyncio.create_task(maintain_lease())

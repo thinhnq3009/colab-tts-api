@@ -52,9 +52,9 @@ async def wait_redis(redis, process):
     raise RuntimeError("benchmark_redis_unavailable")
 
 
-async def wave(queue, redis, worker, fixtures, revisions, timeout, label):
+async def wave(queue, worker, fixtures, revisions, timeout, label):
     started = time.monotonic()
-    before = json.loads(await redis.get(NAMESPACE+"heartbeat") or "{}")
+    before = next(iter((await queue.workers()).values()), {})
     ids = {}
     # The worker can admit only eight outstanding jobs per tenant. Feed remaining
     # fixtures when capacity returns, preserving the same submission order.
@@ -88,7 +88,7 @@ async def wave(queue, redis, worker, fixtures, revisions, timeout, label):
                                            if stage.get("first_started_at") and stage.get("finished_at") else None,
                                            "retries": stage.get("retries", 0)}
                                     for kind, stage in stages.items()}}
-        heartbeat = json.loads(await redis.get(NAMESPACE + "heartbeat") or "{}")
+        heartbeat = next(iter((await queue.workers()).values()), {})
         resource = heartbeat.get("resources", {})
         if resource:
             peaks["vram_mib"] = max(peaks["vram_mib"], resource["used"])
@@ -97,7 +97,7 @@ async def wave(queue, redis, worker, fixtures, revisions, timeout, label):
         await asyncio.sleep(0.5)
     wall = time.monotonic() - started
     await asyncio.sleep(float(os.getenv("UAI_HEARTBEAT_MS", "5000"))/1000 + .5)
-    after = json.loads(await redis.get(NAMESPACE + "heartbeat") or "{}")
+    after = next(iter((await queue.workers()).values()), {})
     def count(key):
         return after.get("counters", {}).get(key, 0) - before.get("counters", {}).get(key, 0)
     def model_delta(key):
@@ -156,7 +156,7 @@ async def trial(mode, index, root, fixtures, pins, timeout):
                 queue = Queue(redis)
                 rows = []
                 for label in ("cold", "warm"):
-                    rows.append(await wave(queue, redis, worker, fixtures, pins, timeout, label))
+                    rows.append(await wave(queue, worker, fixtures, pins, timeout, label))
                 return rows
             finally:
                 if worker is not None and worker.poll() is None:

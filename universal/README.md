@@ -2,7 +2,7 @@
 
 Use [Universal_AI_Worker.ipynb](../notebooks/Universal_AI_Worker.ipynb) in Batch mode for OCR, STT, TTS and voice enrollment on CPU or one T4.
 
-The notebook detects the device before installing dependencies. Choose CPU or T4 in Colab and use **Run all**. Batch and Live use the existing session format. Each device has its own Python environments. The Redis runtime lease allows a single active Batch supervisor per namespace. Drain the previous worker before switching.
+The notebook detects the device before installing dependencies. Choose CPU or T4 in Colab and use **Run all**. Batch and Live use the existing session format. Each device has its own Python environments. Multiple Batch Colab runtimes can use the same valid session, Redis queue and S3 bucket. Each supervisor generates its own ID. Redis grants a lease to one worker per stage at a time. If a worker disconnects, another can resume eligible stages from saved checkpoints after lease expiry and retry backoff. Update the dispatcher first, then restart each notebook with matching model revisions.
 
 On CPU, Batch runs one stage at a time with batch size 1. It unloads the previous engine and checks available RAM before loading another. The per-engine MiB budgets apply to RAM here. The notebook reserves 9 GiB for a cold STT start plus 1 GiB of system headroom to accommodate ASR and alignment together. CPU uses the pinned FP32 VieNeu ONNX export and MOSS ONNX codec, Qwen ASR and ForcedAligner in PyTorch FP32, and the same PP-OCRv5 Server weights. The voice profile format, model IDs, audio settings and OCR sampling stay unchanged. CPU and CUDA outputs can differ, especially for sampled speech. Long jobs can still hit their original API deadlines.
 
@@ -31,7 +31,7 @@ Use the asynchronous `POST /v1/tts` for batch playback. Poll the job and downloa
 
 | Method and path | Request |
 | --- | --- |
-| `GET /v1/health/ready` | Read the latest batch heartbeat and the readiness of OCR, STT, TTS and voice enrollment. A configured model can be cold before the first job. |
+| `GET /v1/health/ready` | List active Batch worker IDs in `workers` and read the combined readiness of OCR, STT, TTS and voice enrollment. A configured model can be cold before the first job. |
 | `POST /v1/uploads` | Get a checksum-bound S3 PUT URL for an image, audio file or video. |
 | `POST /v1/ocr` | Submit uploaded PNG/JPEG or video. `roi` defaults to the full image. |
 | `POST /v1/stt` | Submit uploaded audio or video. Set `source_language` if known. |

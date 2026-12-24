@@ -88,6 +88,9 @@ class Queue:
     async def release(self, owner):
         await self.run("release", owner)
 
+    async def workers(self):
+        return {owner: json.loads(data) for owner, data in await self.run("workers", "")}
+
     async def reconcile(self):
         await self.run("reconcile", "")
 

@@ -3,7 +3,9 @@ local p = KEYS[1]
 local op, id = ARGV[1], ARGV[2]
 local clock = redis.call('TIME')
 local now = tonumber(clock[1])*1000 + math.floor(tonumber(clock[2])/1000)
-local runtime = p .. 'runtime'
+local workers = p .. 'workers'
+local function runtime(owner) return p .. 'runtime:' .. owner end
+local function heartbeat(owner) return p .. 'heartbeat:' .. owner end
 local due = p .. 'due'
 local active = p .. 'active'
 local retention = 7*86400
@@ -108,19 +110,34 @@ local function admit(job)
     return true
 end
 if op == 'runtime' then
-    local owner = redis.call('GET', runtime)
-    if owner and owner ~= id then return 0 end
-    redis.call('SET', runtime, id, 'PX', ARGV[3])
+    redis.call('SET', runtime(id), id, 'PX', ARGV[3])
     return 1
 end
 if op == 'release' then
-    if redis.call('GET', runtime) == id then return redis.call('DEL', runtime, p .. 'heartbeat') end
-    return 0
+    redis.call('ZREM', workers, id)
+    return redis.call('DEL', runtime(id), heartbeat(id))
 end
 if op == 'advertise' then
-    if redis.call('GET', runtime) ~= id then return 0 end
-    redis.call('SET', p .. 'heartbeat', ARGV[4], 'PX', ARGV[3])
+    if not redis.call('GET', runtime(id)) then return 0 end
+    local stale = redis.call('ZRANGEBYSCORE', workers, '-inf', now, 'LIMIT', 0, 128)
+    if #stale > 0 then redis.call('ZREM', workers, unpack(stale)) end
+    redis.call('SET', heartbeat(id), ARGV[4], 'PX', ARGV[3])
+    redis.call('ZADD', workers, now + tonumber(ARGV[3]), id)
     return 1
+end
+if op == 'workers' then
+    local result = {}
+    for _, owner in ipairs(redis.call('ZRANGEBYSCORE', workers, '(' .. now, '+inf')) do
+        local data = redis.call('GET', heartbeat(owner))
+        if data and redis.call('GET', runtime(owner)) then
+            table.insert(result, {owner, data})
+        end
+    end
+    -- A worker from the previous release can still be draining during rollout.
+    local legacy_owner = redis.call('GET', p .. 'runtime')
+    local legacy_data = redis.call('GET', p .. 'heartbeat')
+    if legacy_data then table.insert(result, {legacy_owner or '', legacy_data}) end
+    return result
 end
 if op == 'replay' then
     local existing = redis.call('GET', id)
@@ -210,7 +227,7 @@ local stage = hget(jobkey(job), ARGV[3])
 if not stage then return false end
 if op == 'claim' then
     local owner = ARGV[5]
-    if stage.state ~= 'READY' or redis.call('GET', runtime) ~= owner then return false end
+    if stage.state ~= 'READY' or not redis.call('GET', runtime(owner)) then return false end
     local entries = redis.call('XCLAIM', stream(stage.kind), group, 'runtime', 0, stage.entry, 'FORCE', 'JUSTID')
     if #entries ~= 1 then
         stage.entry = redis.call('XADD', stream(stage.kind), '*', 'stage', member(job, stage))
@@ -231,7 +248,7 @@ if op == 'claim' then
     return {cjson.encode(job), cjson.encode(stage), cjson.encode(inputs)}
 end
 if stage.state ~= 'RUNNING' or stage.token ~= ARGV[4] or stage.lease_until <= now
-    or redis.call('GET', runtime) ~= stage.owner then return false end
+    or not redis.call('GET', runtime(stage.owner)) then return false end
 if op == 'renew' then
     stage.lease_until = math.min(job.deadline, now + tonumber(ARGV[5]))
     redis.call('ZADD', due, stage.lease_until, member(job, stage))

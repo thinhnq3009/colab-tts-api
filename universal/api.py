@@ -1,6 +1,5 @@
 import base64
 import hashlib
-import json
 from typing import Annotated, Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -14,7 +13,7 @@ from dispatcher.config import LEGACY_VOICES
 from shared.voices import CLONE_ID, LEGACY_PRESETS, VoiceRef
 
 from .config import MAX_BYTES, revisions
-from .queue import NAMESPACE, encode, graph
+from .queue import encode, graph
 from .storage import IntegrityError, Storage
 
 ID = r"^[0-9a-f]{32}$"
@@ -119,6 +118,7 @@ class Capability(BaseModel):
 class BatchReadiness(BaseModel):
     status: Literal["ok", "degraded", "worker_offline", "queue_unavailable"]
     workers_available: bool
+    workers: list[str] = Field(default_factory=list, description="IDs of active batch workers.")
     capabilities: dict[str, Capability]
 
 
@@ -184,30 +184,32 @@ def router(settings, auth):
              responses={503: {"description": "Batch worker or queue unavailable.", "model": BatchReadiness}})
     async def batch_ready(request: Request):
         try:
-            raw = await request.app.state.video_queue.redis.get(NAMESPACE + "heartbeat")
+            workers = await request.app.state.video_queue.workers()
         except (RedisError, OSError, TimeoutError):
             return JSONResponse({"status": "queue_unavailable", "workers_available": False,
-                                 "capabilities": {}}, status_code=503, headers={"Cache-Control": "no-store"})
-        heartbeat = json.loads(raw) if raw else {}
-        configured = set(heartbeat.get("configured", ()))
-        loading = set(heartbeat.get("loading", ()))
-        warm = set(heartbeat.get("warm", ()))
+                                 "workers": [], "capabilities": {}}, status_code=503, headers={"Cache-Control": "no-store"})
+        configured = {kind for worker in workers.values() for kind in worker.get("configured", ())}
+        loading = {kind for worker in workers.values() for kind in worker.get("loading", ())}
+        warm = {kind for worker in workers.values() for kind in worker.get("warm", ())}
         capabilities = {}
         for kind in BATCH_CAPABILITIES:
-            if not heartbeat:
+            if not workers:
                 state = "worker_offline"
             elif kind not in configured or (kind == "voice_clone" and not settings.voice_clone_enabled):
                 state = "disabled"
+            elif kind in warm:
+                state = "warm"
             elif kind in loading:
                 state = "loading"
             else:
-                state = "warm" if kind in warm else "cold"
+                state = "cold"
             capabilities[kind] = {"available": state in {"loading", "warm", "cold"}, "state": state}
         status = "ok" if all(cap["available"] for cap in capabilities.values()) else "degraded"
         return JSONResponse(
-            {"status": status if heartbeat else "worker_offline",
-             "workers_available": bool(heartbeat), "capabilities": capabilities},
-            status_code=200 if heartbeat else 503, headers={"Cache-Control": "no-store"},
+            {"status": status if workers else "worker_offline",
+             "workers_available": bool(workers), "workers": sorted(owner for owner in workers if owner),
+             "capabilities": capabilities},
+            status_code=200 if workers else 503, headers={"Cache-Control": "no-store"},
         )
 
     @api.post("/video/uploads", tags=["Video"], summary="Create a video upload URL",
@@ -377,19 +379,19 @@ def router(settings, auth):
         state = request.app.state
         job, stages, voice_valid = await read(state, job_id, tenant)
         try:
-            raw = await state.video_queue.redis.get(NAMESPACE + "heartbeat")
+            workers = await state.video_queue.workers()
         except RedisError:
             raise HTTPException(503, "queue_unavailable") from None
         result = {"id": job_id, "state": job["state"], "error": job.get("error"),
                   "deadline_ms": job["deadline"], "stages": {}}
-        worker = json.loads(raw) if raw else None
+        configured = {kind for worker in workers.values() for kind in worker.get("configured", ())}
         for kind, stage in stages.items():
             detail = {name: stage[name] for name in ("state", "attempts", "error", "retry_at") if name in stage}
             detail["checkpoints"] = len(stage.get("checkpoints", {}))
             if stage["state"] == "READY":
                 reason = "worker_offline"
-                if worker:
-                    reason = "waiting_scheduler" if kind in worker["configured"] else "waiting_engine"
+                if workers:
+                    reason = "waiting_scheduler" if kind in configured else "waiting_engine"
                 detail["pending_reason"] = reason
             result["stages"][kind] = detail
         if job["state"] == "SUCCEEDED" and voice_valid:
