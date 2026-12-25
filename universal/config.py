@@ -10,6 +10,14 @@ ALIGNER_REPO = "Qwen/Qwen3-ForcedAligner-0.6B"
 ALIGNER_REVISION = "c7cbfc2048c462b0d63a45797104fc9db3ad62b7"
 MAX_BYTES = 512 * 1024 * 1024
 MAX_SECONDS = 1800
+OCR_CHUNK_SECONDS = 20
+STT_CHUNK_SECONDS = 10
+
+
+def chunk_seconds(spec, kind):
+    # Jobs persisted before configurable chunks must resume at their original offsets.
+    return spec.get(f"{kind}_chunk_seconds", 2 if kind == "ocr" else 8)
+
 DEFAULT_ASR_REPO = "Qwen/Qwen3-ASR-0.6B"
 DEFAULT_ASR_REVISION = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
 DEFAULT_OCR_REVISION = "ca867c897ecbca8873081573a802ad70d499cb94.b26c3587fda8da3c8ec0ce357214b4d661ff1558"

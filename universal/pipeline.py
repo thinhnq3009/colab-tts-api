@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .config import PIPELINE
+from .config import PIPELINE, chunk_seconds
 from .media import blocking, extract_audio, extract_frames, extract_image, probe, probe_image, render, video_ocr_geometry
 
 LOG = logging.getLogger(__name__)
@@ -140,7 +140,7 @@ class Pipeline:
         info = await self.read(claim.inputs["prepare"], path)
         spec, duration = claim.job["spec"], info["duration"]
         geometry = video_ocr_geometry(info["video"], spec["roi"]) if ocr else None
-        size = 2000 if ocr else 8000
+        size = 1000 * chunk_seconds(spec, "ocr" if ocr else "stt")
         keys = [str(start) for start in range(0, duration, size)]
         checkpoints = claim.stage.get("checkpoints", {})
         todo = missing_steps(keys, checkpoints, 1 if ocr else batch)

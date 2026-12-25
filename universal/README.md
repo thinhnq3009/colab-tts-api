@@ -51,6 +51,10 @@ Use the asynchronous `POST /v1/tts` for batch playback. Poll the job and downloa
 | `GET /v1/voices/{voice_id}` | Poll enrollment. When the voice is `ready`, pass its ID as `voice` in `POST /v1/tts`. |
 | `DELETE /v1/voices/{voice_id}` | Tombstone the voice and schedule deletion of its reference and profile artifacts. |
 
+Video OCR accepts `ocr_chunk_seconds` (default 20) on `POST /v1/ocr`. Transcript STT accepts `stt_chunk_seconds` (default 10) on `POST /v1/stt`. Both fields are available on `POST /v1/video/jobs`, for example `{"media": ..., "source_mode":"hybrid", "ocr_chunk_seconds":15, "stt_chunk_seconds":10}`. Use whole seconds from 1 to 30. OCR still samples at 5 fps. Image OCR does not use video checkpoints.
+
+Poll `stages.ocr.chunk_seconds` and `stages.stt.chunk_seconds` for effective values. Existing jobs retain 2/8 seconds on resume. Drain old workers and update workers before enabling the updated dispatcher.
+
 Use a tenant bearer token and send `Idempotency-Key` with job submissions. The `/v1/video/*` paths below remain available for video dubbing and hybrid processing.
 
 ### Standalone speech

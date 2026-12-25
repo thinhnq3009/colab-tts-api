@@ -13,7 +13,7 @@ from dispatcher.config import LEGACY_VOICES
 from shared.voices import CLONE_ID, LEGACY_PRESETS, VoiceRef
 
 from . import review
-from .config import MAX_BYTES, revisions
+from .config import MAX_BYTES, OCR_CHUNK_SECONDS, STT_CHUNK_SECONDS, chunk_seconds, revisions
 from .queue import encode, graph
 from .storage import IntegrityError, Storage
 
@@ -41,6 +41,7 @@ JOB_ERRORS = API_ERRORS | {
     429: {"description": "The queue or upload rate limit is reached."},
 }
 JOB_LOOKUP_ERRORS = API_ERRORS | {404: {"description": "Job does not exist or belongs to another tenant."}}
+VIDEO_EXAMPLE = {"sha256": "c" * 64, "size": 10485760, "content_type": "video/mp4"}
 IMAGE_EXAMPLE = {"sha256": "a" * 64, "size": 26340, "content_type": "image/png"}
 AUDIO_EXAMPLE = {"sha256": "b" * 64, "size": 82040, "content_type": "audio/mpeg"}
 TTS_EXAMPLES = {
@@ -66,7 +67,12 @@ class Upload(BaseModel):
         return self
 
 
+ChunkSeconds = Annotated[int, Field(strict=True, ge=1, le=30, description="Seconds per recognition checkpoint.")]
+
+
 class Job(BaseModel):
+    ocr_chunk_seconds: ChunkSeconds = OCR_CHUNK_SECONDS
+    stt_chunk_seconds: ChunkSeconds = STT_CHUNK_SECONDS
     model_config = ConfigDict(extra="forbid")
     media: Upload
     source_mode: Literal["ocr", "stt", "hybrid"]
@@ -98,7 +104,12 @@ class Recognition(BaseModel):
     priority: int = Field(default=0, ge=0, le=3)
 
 
+class Transcription(Recognition):
+    stt_chunk_seconds: ChunkSeconds = STT_CHUNK_SECONDS
+
+
 class OCR(Recognition):
+    ocr_chunk_seconds: ChunkSeconds = OCR_CHUNK_SECONDS
     roi: tuple[float, float, float, float] = Field(
         default=(0, 0, 1, 1), description="Normalized [x, y, width, height]. The default covers the full frame.",
     )
@@ -142,6 +153,7 @@ class StageStatus(BaseModel):
     error: str | None = None
     retry_at: int | None = None
     checkpoints: int
+    chunk_seconds: int | None = None
     pending_reason: Literal["worker_offline", "waiting_scheduler", "waiting_engine"] | None = None
 
 
@@ -225,6 +237,8 @@ def router(settings, auth):
                           "Submit the job with the same metadata after upload.",
               responses=API_ERRORS | {429: {"description": "Upload rate limit reached."}})
     async def upload(body: Annotated[Upload, Body(openapi_examples={
+        "video": {"summary": "Video OCR · 20 giây mỗi đoạn, 5 hình/giây",
+                  "value": {"media": VIDEO_EXAMPLE, "ocr_chunk_seconds": 20}},
         "image": {"summary": "Example image metadata", "value": IMAGE_EXAMPLE},
         "audio": {"summary": "Example audio metadata", "value": AUDIO_EXAMPLE},
     })], request: Request, tenant: Tenant):
@@ -253,8 +267,13 @@ def router(settings, auth):
         return {"method": "PUT", "url": url, "headers": headers, "expires_in": 300}
 
     @api.post("/ocr", tags=BATCH_TAG, status_code=202, summary="Recognize text in an image or video",
-              description=UPLOAD_THEN_SUBMIT, response_model=JobReceipt, responses=JOB_ERRORS)
+              description=UPLOAD_THEN_SUBMIT + (
+                  "\n\nVideo OCR lấy 5 hình/giây. `ocr_chunk_seconds` mặc định 20 giây, không áp dụng cho ảnh. "
+                  "Chọn số nguyên từ 1 đến 30 khi tạo job. Xem `chunk_seconds` trong từng stage khi lấy trạng thái."
+              ), response_model=JobReceipt, responses=JOB_ERRORS)
     async def submit_ocr(body: Annotated[OCR, Body(openapi_examples={
+        "video": {"summary": "Video OCR · 20 giây mỗi đoạn, 5 hình/giây",
+                  "value": {"media": VIDEO_EXAMPLE, "ocr_chunk_seconds": 20}},
         "image": {"summary": "PNG image", "value": {"media": IMAGE_EXAMPLE}},
     })], request: Request, tenant: Tenant, idem: RequestId):
         try:
@@ -264,9 +283,12 @@ def router(settings, auth):
         return await submit(job, request, tenant, idem)
 
     @api.post("/stt", tags=BATCH_TAG, status_code=202, summary="Transcribe audio or video",
-              description=UPLOAD_THEN_SUBMIT, response_model=JobReceipt, responses=JOB_ERRORS)
-    async def submit_stt(body: Annotated[Recognition, Body(openapi_examples={
-        "audio": {"summary": "Vietnamese MP3", "value": {"media": AUDIO_EXAMPLE, "source_language": "vi"}},
+              description=UPLOAD_THEN_SUBMIT + (
+                  "\n\n`stt_chunk_seconds` mặc định 10 giây cho transcript. "
+                  "Chọn số nguyên từ 1 đến 30 khi tạo job. Xem `chunk_seconds` trong từng stage khi lấy trạng thái."
+              ), response_model=JobReceipt, responses=JOB_ERRORS)
+    async def submit_stt(body: Annotated[Transcription, Body(openapi_examples={
+        "audio": {"summary": "Vietnamese MP3", "value": {"media": AUDIO_EXAMPLE, "source_language": "vi", "stt_chunk_seconds": 10}},
     })], request: Request, tenant: Tenant, idem: RequestId):
         try:
             job = Job(**body.model_dump(), source_mode="stt")
@@ -319,11 +341,23 @@ def router(settings, auth):
         return {"pitch": pitch, "encoder_revision": settings.encoder_revision}
 
     @api.post("/video/jobs", tags=["Video"], status_code=202, summary="Submit a video processing job",
-              description=UPLOAD_THEN_SUBMIT, response_model=JobReceipt, responses=JOB_ERRORS)
-    async def submit(body: Job, request: Request, tenant: Tenant, idem: RequestId):
+              description=UPLOAD_THEN_SUBMIT + (
+                  "\n\n`ocr_chunk_seconds` mặc định 20 giây. `stt_chunk_seconds` mặc định 10 giây. "
+                  "Chọn số nguyên từ 1 đến 30 khi tạo job. Xem `chunk_seconds` trong từng stage khi lấy trạng thái."
+              ), response_model=JobReceipt, responses=JOB_ERRORS)
+    async def submit(body: Annotated[Job, Body(openapi_examples={
+        "hybrid": {"summary": "OCR 20 giây và STT 10 giây",
+                   "value": {"media": VIDEO_EXAMPLE, "source_mode": "hybrid",
+                             "ocr_chunk_seconds": 20, "stt_chunk_seconds": 10}},
+    })], request: Request, tenant: Tenant, idem: RequestId):
         state = request.app.state
         spec = body.model_dump(mode="json")
-        digest = hashlib.sha256(encode(spec).encode()).hexdigest()
+        # Preserve replay of pre-upgrade requests while persisting the effective sizes.
+        identity = spec.copy()
+        for field in ("ocr_chunk_seconds", "stt_chunk_seconds"):
+            if spec[field] == Job.model_fields[field].default:
+                identity.pop(field)
+        digest = hashlib.sha256(encode(identity).encode()).hexdigest()
         if previous := await replay(state, tenant, idem, digest):
             return previous
         key = media_key(tenant, body.media.sha256)
@@ -394,6 +428,8 @@ def router(settings, auth):
         for kind, stage in stages.items():
             detail = {name: stage[name] for name in ("state", "attempts", "error", "retry_at") if name in stage}
             detail["checkpoints"] = len(stage.get("checkpoints", {}))
+            if kind in ("ocr", "stt") and not job["spec"]["media"]["content_type"].startswith("image/"):
+                detail["chunk_seconds"] = chunk_seconds(job["spec"], kind)
             if stage["state"] == "READY":
                 reason = "worker_offline"
                 if workers:

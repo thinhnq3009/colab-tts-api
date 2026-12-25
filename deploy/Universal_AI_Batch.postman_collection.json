@@ -132,13 +132,14 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\"media\":{\n  \"sha256\": \"{{media_sha256}}\",\n  \"size\": {{media_size}},\n  \"content_type\": \"{{media_content_type}}\"\n}}",
+          "raw": "{\"media\":{\n  \"sha256\": \"{{media_sha256}}\",\n  \"size\": {{media_size}},\n  \"content_type\": \"{{media_content_type}}\"\n},\n  \"ocr_chunk_seconds\": 20\n}",
           "options": {
             "raw": {
               "language": "json"
             }
           }
-        }
+        },
+        "description": "Optional ocr_chunk_seconds accepts whole seconds from 1 to 30. Default 20."
       },
       "event": [
         {
@@ -170,13 +171,14 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\"media\":{\n  \"sha256\": \"{{media_sha256}}\",\n  \"size\": {{media_size}},\n  \"content_type\": \"{{media_content_type}}\"\n}}",
+          "raw": "{\"media\":{\n  \"sha256\": \"{{media_sha256}}\",\n  \"size\": {{media_size}},\n  \"content_type\": \"{{media_content_type}}\"\n},\n  \"stt_chunk_seconds\": 10\n}",
           "options": {
             "raw": {
               "language": "json"
             }
           }
-        }
+        },
+        "description": "Optional stt_chunk_seconds accepts whole seconds from 1 to 30. Default 10."
       },
       "event": [
         {
