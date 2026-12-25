@@ -2,6 +2,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -19,8 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = json.loads((ROOT / "notebooks/Universal_AI_Worker.ipynb").read_text())
 
 
-def cell(index):
-    return "".join(NOTEBOOK["cells"][index]["source"])
+def cell(number):
+    entry = next(c for c in NOTEBOOK["cells"] if c["id"] == f"uai-{number}")
+    return "".join(entry["source"])
 
 
 def test_notebook_syntax():
@@ -28,6 +30,22 @@ def test_notebook_syntax():
     for c in NOTEBOOK["cells"]:
         if c["cell_type"] == "code":
             compile("".join(c["source"]), c["id"], "exec")
+
+
+def test_session_upload_first(monkeypatch):
+    first = NOTEBOOK["cells"][0]
+    assert first["cell_type"] == "code" and "cellView" not in first["metadata"]
+    assert "drive.mount" not in str(NOTEBOOK) and "/content/drive" not in str(NOTEBOOK)
+    upload = Mock(return_value={"session.json": b"{}"})
+    colab = SimpleNamespace(files=SimpleNamespace(upload=upload))
+    monkeypatch.setitem(sys.modules, "google.colab", colab)
+    ns = {}
+    exec("".join(first["source"]), ns)
+    assert ns["uploaded"] == upload.return_value
+    with pytest.raises(ValueError, match="Missing session fields"):
+        exec("".join(NOTEBOOK["cells"][1]["source"]), ns)
+    upload.assert_called_once()
+    assert not Path(upload.call_args.kwargs["target_dir"]).exists()
 
 
 @pytest.mark.parametrize("gpu,device", [(None, "cpu"), ("Tesla T4, 15360 MiB, 570", "cuda"),
@@ -47,9 +65,9 @@ def test_notebook_bootstrap(monkeypatch, tmp_path, gpu, device, mode):
     assert ns["DEVICE"] == device
     account = "worker" if mode == "live" else "video-worker"
     ns.update(source=ROOT, hashlib=hashlib, worker_session=None, urlsplit=urlsplit,
-              secret=lambda key: f"rediss://{account}@host" if key == "REDIS_URL" else "value",
-              DRIVE_CACHE=tmp_path, LOCAL_CACHE=tmp_path, SCRATCH=tmp_path)
+              secret=lambda key: f"rediss://{account}@host" if key == "REDIS_URL" else "value")
     exec(cell(6).replace("/content/uai-env", str(tmp_path)), ns)
+    exec(cell(10).replace("/content", str(tmp_path)), ns)
     for i in (12, 14, 18, 20):
         exec(cell(i), ns)
     env = ns["env"]
@@ -61,6 +79,9 @@ def test_notebook_bootstrap(monkeypatch, tmp_path, gpu, device, mode):
         assert ("worker.onnx_assets" in commands) == (device == "cpu")
         assert ("torch==2.8.0+cu128" in commands) == (device == "cuda")
         return
+    assert Path(env["UAI_DRIVE_CACHE"]) == tmp_path / "uai-downloads"
+    assert Path(env["UAI_DRIVE_CACHE"]).is_dir()
+    assert env["UAI_DRIVE_CACHE"] != env["UAI_LOCAL_CACHE"]
     if device == "cpu":
         assert "nvidia-smi" not in commands and "cu128" not in commands and "paddlepaddle_gpu" not in commands
         assert "paddlepaddle==3.2.2" in commands and "torch==2.8.0+cpu" in commands
